@@ -80,7 +80,8 @@ async def test_the_run_queues_one_job_per_tracked_instrument_and_no_duplicates(y
     load("AAPL", "SAN.MC")
     tracking.record(["NEWCO"], [], SINCE)  # tracked, first load still queued
     async with queue_app.open_async():
-        assert await tasks.nightly_sync(timestamp=0) == 3
+        # Three Instruments, and EUR (SAN.MC's currency, tracked with it).
+        assert await tasks.nightly_sync(timestamp=0) == 4
         jobs = sync_jobs(queue_connector)
         assert sorted(job["args"]["symbol"] for job in jobs) == ["AAPL", "NEWCO", "SAN.MC"]
         assert {job["queueing_lock"] for job in jobs} == {
@@ -91,7 +92,7 @@ async def test_the_run_queues_one_job_per_tracked_instrument_and_no_duplicates(y
         assert await tasks.nightly_sync(timestamp=0) == 0
     assert len(sync_jobs(queue_connector)) == 3
     run = nightly.report(TUESDAY).last_run
-    assert (run.queued, run.already_queued) == (0, 3)
+    assert (run.queued, run.already_queued) == (0, 4)
 
 
 async def test_a_job_fills_the_forward_gap_up_to_the_last_finished_session(
@@ -113,7 +114,8 @@ async def test_a_job_fills_the_forward_gap_up_to_the_last_finished_session(
     assert [job["status"] for job in sync_jobs(queue_connector)] == ["succeeded"] * 2
 
     run = nightly.report(TUESDAY).last_run
-    assert (run.queued, run.succeeded, run.failed, run.pending) == (2, 2, 0, 0)
+    # Two Instruments and EUR.
+    assert (run.queued, run.succeeded, run.failed, run.pending) == (3, 3, 0, 0)
     assert run.finished_at is not None
 
 
@@ -152,7 +154,7 @@ async def test_a_failing_symbol_does_not_block_the_others_and_ends_failed(
 
     report = nightly.report(TUESDAY)
     run = report.last_run
-    assert (run.queued, run.succeeded, run.failed, run.pending) == (2, 1, 1, 0)
+    assert (run.queued, run.succeeded, run.failed, run.pending) == (3, 2, 1, 0)  # with EUR
     assert run.finished_at is not None
     assert [f.symbol for f in report.failed] == ["AAPL"]
     assert "Yahoo is down for AAPL" in report.failed[0].error
@@ -161,7 +163,7 @@ async def test_a_failing_symbol_does_not_block_the_others_and_ends_failed(
     night(WEDNESDAY)
     del yahoo.history_errors["AAPL"]
     async with queue_app.open_async():
-        assert await tasks.nightly_sync(timestamp=0) == 2
+        assert await tasks.nightly_sync(timestamp=0) == 3
         await worker()
     assert stored_dates(database, "AAPL")[-1] == date(2026, 12, 15)
     assert nightly.report(WEDNESDAY).failed == []

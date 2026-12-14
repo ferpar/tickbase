@@ -5,6 +5,8 @@ fresh, and from when. Tracking never expires.
 loaded, and those whose `since` moved earlier than what was loaded. The api
 loads the first few of them inline (`load_inline`) and queues the rest as
 `sync_instrument` jobs; both take the same per-Symbol lock (see `sync`).
+Currencies (asked for, or a Tracked Instrument's own, see `fx`) are loaded
+by `sync_currency` jobs.
 """
 
 from __future__ import annotations
@@ -16,8 +18,8 @@ from typing import Literal
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from tickbase import db, finished_bars, sync
-from tickbase.schema import tracked_currencies, tracked_instruments
+from tickbase import db, finished_bars, fx, sync
+from tickbase.schema import tracked_instruments
 from tickbase.yahoo import ProviderError
 
 logger = logging.getLogger(__name__)
@@ -62,9 +64,8 @@ def record(symbols: list[str], currencies: list[str], since: date) -> list[str]:
             needs_load = {
                 row.symbol for row in rows if row.loaded_since is None or row.since < row.loaded_since
             }
-        if currencies:
-            # Recorded only: FX Rates are loaded by tickbase#4.
-            conn.execute(_upsert_since(tracked_currencies, "currency", currencies, since))
+        # Sub-units are tracked as their parent; USD needs no tracking.
+        fx.track(conn, currencies, since)
     return [s for s in symbols if s in needs_load]
 
 

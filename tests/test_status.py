@@ -36,6 +36,7 @@ def test_the_nightly_state_is_shown_only_to_apps(client, auth_headers, yahoo):
     }
     assert body["nightly"]["failed"] == {}
     assert body["nightly"]["stale"] == []
+    assert body["nightly"]["failed_currencies"] == {}
 
 
 def test_failed_symbols_and_stale_instruments(client, auth_headers, yahoo, clock):
@@ -69,5 +70,5 @@ def test_failed_symbols_and_stale_instruments(client, auth_headers, yahoo, clock
 
 def test_before_any_run(client, auth_headers):
     assert client.get("/v1/status", headers=auth_headers).json()["nightly"] == {
-        "last_run": None, "failed": {}, "stale": [],
+        "last_run": None, "failed": {}, "stale": [], "failed_currencies": {},
     }

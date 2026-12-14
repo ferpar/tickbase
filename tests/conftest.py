@@ -297,7 +297,7 @@ def auth_headers():
 
 TABLES = (
     "daily_bars", "splits", "instruments", "tracked_instruments", "tracked_currencies",
-    "nightly_runs", "nightly_run_symbols",
+    "fx_rates", "nightly_runs", "nightly_run_symbols",
 )
 
 

@@ -5,7 +5,6 @@ GET  /v1/instruments?symbols=
 POST /v1/instruments/track
 """
 
-import re
 from datetime import date
 from typing import Annotated, Literal
 
@@ -13,7 +12,7 @@ from fastapi import APIRouter, HTTPException, Query, status
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, field_validator
 
-from tickbase import instruments, tasks, tracking, yahoo
+from tickbase import fx, instruments, tasks, tracking, yahoo
 from tickbase.auth import CurrentApp
 from tickbase.instruments import FactsErrorCode
 from tickbase.symbols import normalize_symbols
@@ -24,9 +23,6 @@ MAX_FACTS_SYMBOLS = 100
 MAX_TRACK_SYMBOLS = 500
 MAX_TRACK_CURRENCIES = 100
 MAX_SEARCH_RESULTS = 25
-
-_CURRENCY = re.compile(r"^[A-Za-z]{3}$")
-
 
 # --- search ---------------------------------------------------------------
 
@@ -131,7 +127,7 @@ class TrackRequest(BaseModel):
     @classmethod
     def _currency_codes(cls, value: list[str]) -> list[str]:
         codes = list(dict.fromkeys(c.strip() for c in value if c.strip()))
-        bad = [c for c in codes if not _CURRENCY.match(c)]
+        bad = [c for c in codes if not fx.is_currency_code(c)]
         if bad:
             raise ValueError(f"not currency codes: {bad}")
         return codes
@@ -145,8 +141,10 @@ class SymbolTrackOut(BaseModel):
 
 
 class CurrencyTrackOut(BaseModel):
-    # tracked: recorded; FX Rates are loaded by a later release (tickbase#4).
-    status: Literal["tracked"]
+    # ready: its FX Rates from `since` are stored and readable now (always so
+    # for USD). queued: a background job loads them; `fx/rates` reports the
+    # currency `pending` until then.
+    status: Literal["ready", "queued"]
 
 
 class TrackResponse(BaseModel):
@@ -158,7 +156,8 @@ class TrackResponse(BaseModel):
 async def track(body: TrackRequest, caller: CurrentApp) -> TrackResponse:
     """Keep these Instruments (and currencies) fresh from `since`. Tracking
     never expires; tracking a known Symbol with an earlier `since` extends its
-    history backwards.
+    history backwards. Each Instrument's currency is tracked from the same
+    `since`; a sub-unit currency (GBp) is tracked as its parent (GBP).
 
     Of the Symbols that need a load, the first `TRACK_INLINE_LIMIT` are loaded
     before the call returns; the rest are queued. Async route: jobs are
@@ -180,7 +179,14 @@ async def track(body: TrackRequest, caller: CurrentApp) -> TrackResponse:
             await tasks.queue_sync(symbol)
         statuses[symbol] = outcome
 
+    # FX Rates are loaded by jobs: the currencies asked for, and those of the
+    # Symbols whose facts are stored by now (a queued Symbol's job queues
+    # its own currency once its facts are known).
+    loading = set(await tasks.queue_currency_loads(currencies=body.currencies, symbols=symbols))
     return TrackResponse(
         symbols={s: SymbolTrackOut(status=st) for s, st in statuses.items()},
-        currencies={c: CurrencyTrackOut(status="tracked") for c in body.currencies},
+        currencies={
+            c: CurrencyTrackOut(status="queued" if fx.normalize(c)[0] in loading else "ready")
+            for c in body.currencies
+        },
     )

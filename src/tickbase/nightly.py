@@ -23,9 +23,13 @@ history is never deleted; once it gets new bars it is no longer Stale and is
 queued every night again. An Instrument whose first load hasn't finished is
 always due.
 
+Tracked currencies are synced the same way: one `sync_currency` job per
+tracked currency (per-currency queueing lock), every night (a currency is
+never Stale), filling its FX Rates' gap up to the last finished session.
+
 The run and each job's outcome are stored (`nightly_runs`,
-`nightly_run_symbols`) for `/v1/status` and for the weekly check of Stale
-Instruments. Each job records its outcome when it ends: what
+`nightly_run_symbols`, with `kind` telling Instrument and currency jobs
+apart) for `/v1/status` and for the weekly check of Stale Instruments. Each job records its outcome when it ends: what
 `sync.sync_instrument` returned, or `failed` once its retries are spent. The
 next run queues a failed Symbol again: the nightly re-queue is the final
 safety net behind the retries and the stalled-job task.
@@ -33,6 +37,7 @@ safety net behind the retries and the stalled-job task.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
@@ -40,8 +45,14 @@ import sqlalchemy as sa
 from sqlalchemy import Connection
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from tickbase import db, tracking
-from tickbase.schema import daily_bars, nightly_run_symbols, nightly_runs, tracked_instruments
+from tickbase import db, fx, tracking
+from tickbase.schema import (
+    daily_bars,
+    nightly_run_symbols,
+    nightly_runs,
+    tracked_currencies,
+    tracked_instruments,
+)
 
 # Minute, hour, day of month, month, day of week (UTC): 01:00, Tuesday to Saturday.
 NIGHTLY_CRON = "0 1 * * 2-6"
@@ -58,6 +69,10 @@ RUN_RETENTION_DAYS = 60
 SUCCEEDED = ("ready", "not_found", "untracked")
 FAILED = "failed"
 QUEUED = "queued"
+
+# What a job synced (`nightly_run_symbols.kind`).
+INSTRUMENT = "instrument"
+CURRENCY = "currency"
 
 
 @dataclass(frozen=True)
@@ -97,7 +112,7 @@ def tracked_states(conn: Connection) -> list[TrackedState]:
     last_queued_on = (
         sa.select(sa.func.max(nightly_runs.c.run_date))
         .select_from(nightly_run_symbols.join(nightly_runs))
-        .where(nightly_run_symbols.c.symbol == t.c.symbol)
+        .where(nightly_run_symbols.c.kind == INSTRUMENT, nightly_run_symbols.c.symbol == t.c.symbol)
         .scalar_subquery()
     )
     rows = conn.execute(
@@ -122,6 +137,8 @@ class RunPlan:
     # Symbols to queue, in order.
     due: list[str]
     stale_skipped: int
+    # Tracked currencies to queue (all of them), in order.
+    currencies: list[str]
 
 
 def start_run(today: date) -> RunPlan:
@@ -130,39 +147,48 @@ def start_run(today: date) -> RunPlan:
         conn.execute(sa.delete(nightly_runs).where(nightly_runs.c.run_date < today - timedelta(days=RUN_RETENTION_DAYS)))
         states = tracked_states(conn)
         due = [s.symbol for s in states if is_due(s, today)]
+        currencies = fx.tracked(conn)
         run_id = conn.execute(
             sa.insert(nightly_runs)
             .values(run_date=today, stale_skipped=len(states) - len(due))
             .returning(nightly_runs.c.id)
         ).scalar_one()
-    return RunPlan(run_id=run_id, due=due, stale_skipped=len(states) - len(due))
+    return RunPlan(run_id=run_id, due=due, stale_skipped=len(states) - len(due), currencies=currencies)
 
 
-def record_queued(run_id: int, queued: list[str], already_queued: int) -> None:
-    """Note the jobs the run queued, and how many were already waiting. A job
-    that already ended keeps the outcome it recorded."""
+def record_queued(
+    run_id: int, queued: Sequence[str], already_queued: int, currencies: Sequence[str] = ()
+) -> None:
+    """Note the jobs the run queued (Symbols, and `currencies`), and how many
+    were already waiting. A job that already ended keeps the outcome it
+    recorded."""
+    rows = [{"run_id": run_id, "kind": INSTRUMENT, "symbol": s, "outcome": QUEUED} for s in sorted(queued)]
+    rows += [{"run_id": run_id, "kind": CURRENCY, "symbol": c, "outcome": QUEUED} for c in sorted(currencies)]
     with db.engine().begin() as conn:
-        if queued:
+        if rows:
             conn.execute(
                 pg_insert(nightly_run_symbols)
-                .values([{"run_id": run_id, "symbol": s, "outcome": QUEUED} for s in sorted(queued)])
-                .on_conflict_do_nothing(index_elements=[nightly_run_symbols.c.run_id, nightly_run_symbols.c.symbol])
+                .values(rows)
+                .on_conflict_do_nothing(
+                    index_elements=[nightly_run_symbols.c.run_id, nightly_run_symbols.c.kind, nightly_run_symbols.c.symbol]
+                )
             )
         conn.execute(
             sa.update(nightly_runs).where(nightly_runs.c.id == run_id).values(already_queued=already_queued)
         )
 
 
-def record_outcome(run_id: int, symbol: str, outcome: str, error: str | None = None) -> None:
-    """A job of the run ended. Overwrites, so a job that runs again (re-queued
-    after a crash) just records its outcome again."""
+def record_outcome(run_id: int, symbol: str, outcome: str, error: str | None = None, kind: str = INSTRUMENT) -> None:
+    """A job of the run ended (`symbol` is the currency for a currency job).
+    Overwrites, so a job that runs again (re-queued after a crash) just
+    records its outcome again."""
     stmt = pg_insert(nightly_run_symbols).values(
-        run_id=run_id, symbol=symbol, outcome=outcome, error=error, finished_at=sa.func.now()
+        run_id=run_id, kind=kind, symbol=symbol, outcome=outcome, error=error, finished_at=sa.func.now()
     )
     with db.engine().begin() as conn:
         conn.execute(
             stmt.on_conflict_do_update(
-                index_elements=[nightly_run_symbols.c.run_id, nightly_run_symbols.c.symbol],
+                index_elements=[nightly_run_symbols.c.run_id, nightly_run_symbols.c.kind, nightly_run_symbols.c.symbol],
                 set_={"outcome": stmt.excluded.outcome, "error": stmt.excluded.error, "finished_at": stmt.excluded.finished_at},
             )
         )
@@ -198,6 +224,9 @@ class NightlyReport:
     failed: list[FailedSymbol]
     # Stale Instruments, by Symbol.
     stale: list[str]
+    # Tracked currencies whose latest nightly job ended failed (`symbol` is
+    # the currency).
+    failed_currencies: list[FailedSymbol]
 
 
 def _last_run(conn: Connection) -> RunReport | None:
@@ -225,12 +254,12 @@ def _last_run(conn: Connection) -> RunReport | None:
     )
 
 
-def _failed(conn: Connection) -> list[FailedSymbol]:
+def _failed(conn: Connection, kind: str, tracked_table: sa.Table, key: str) -> list[FailedSymbol]:
     s = nightly_run_symbols
     latest = (
         sa.select(s.c.symbol, s.c.outcome, s.c.error, s.c.finished_at)
-        .join(tracked_instruments, tracked_instruments.c.symbol == s.c.symbol)
-        .where(s.c.outcome != QUEUED)
+        .join(tracked_table, tracked_table.c[key] == s.c.symbol)
+        .where(s.c.kind == kind, s.c.outcome != QUEUED)
         .distinct(s.c.symbol)
         .order_by(s.c.symbol, s.c.run_id.desc())
     )
@@ -245,6 +274,7 @@ def report(today: date) -> NightlyReport:
     with db.engine().connect() as conn:
         return NightlyReport(
             last_run=_last_run(conn),
-            failed=_failed(conn),
+            failed=_failed(conn, INSTRUMENT, tracked_instruments, "symbol"),
             stale=[s.symbol for s in tracked_states(conn) if is_stale(s, today)],
+            failed_currencies=_failed(conn, CURRENCY, tracked_currencies, "currency"),
         )
