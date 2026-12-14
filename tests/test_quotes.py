@@ -19,9 +19,22 @@ def test_reports_unpriceable_symbols_per_symbol(yahoo):
     assert result["HALTED"] == QuoteError("no_price")
 
 
-def test_single_symbol_uses_flat_frame(yahoo):
+def test_single_symbol_multiindex_frame_is_priced(yahoo):
+    # Regression: yfinance 1.6.0 returns MultiIndex columns for one Symbol too.
     assert get_quotes(["aapl"]) == {"AAPL": Quote(price=231.5, currency="USD")}
     assert get_quotes(["NOPE2"]) == {"NOPE2": QuoteError("no_price")}
+
+
+def test_single_uncached_symbol_after_cache_hits_is_priced(yahoo):
+    get_quotes(["AAPL"])
+    result = get_quotes(["AAPL", "SAN.MC"])
+    assert yahoo.download_calls[-1] == ["SAN.MC"]
+    assert result["SAN.MC"] == Quote(price=4.512, currency="EUR")
+
+
+def test_single_symbol_flat_frame_is_priced(yahoo):
+    yahoo.flat_single = True
+    assert get_quotes(["AAPL"]) == {"AAPL": Quote(price=231.5, currency="USD")}
 
 
 def test_download_failure_is_reported_as_fetch_failed(yahoo):

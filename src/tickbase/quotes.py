@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Literal
 
+import pandas as pd
 import yfinance as yf
 
 logger = logging.getLogger(__name__)
@@ -53,13 +54,13 @@ class QuoteError:
 QuoteResult = Quote | QuoteError
 
 
-class _TTLCache:
+class _TTLCache[V]:
     def __init__(self, ttl_seconds: float):
         self._ttl = ttl_seconds
-        self._entries: dict[str, tuple[float, object]] = {}
+        self._entries: dict[str, tuple[float, V]] = {}
         self._lock = threading.Lock()
 
-    def get(self, key: str):
+    def get(self, key: str) -> V | None:
         with self._lock:
             entry = self._entries.get(key)
             if entry is None:
@@ -70,7 +71,7 @@ class _TTLCache:
                 return None
             return value
 
-    def put(self, key: str, value: object) -> None:
+    def put(self, key: str, value: V) -> None:
         with self._lock:
             self._entries[key] = (time.monotonic() + self._ttl, value)
 
@@ -79,8 +80,8 @@ class _TTLCache:
             self._entries.clear()
 
 
-_quote_cache = _TTLCache(QUOTE_CACHE_TTL_SECONDS)
-_currency_cache = _TTLCache(CURRENCY_CACHE_TTL_SECONDS)
+_quote_cache: _TTLCache[Quote] = _TTLCache(QUOTE_CACHE_TTL_SECONDS)
+_currency_cache: _TTLCache[str] = _TTLCache(CURRENCY_CACHE_TTL_SECONDS)
 
 
 def clear_caches() -> None:
@@ -122,9 +123,11 @@ def _lookup_currencies(symbols: list[str]) -> dict[str, str | None]:
         return dict(zip(symbols, pool.map(_lookup_currency, symbols)))
 
 
-def _last_close(df, symbol: str, multi: bool) -> float | None:
-    # >1 Symbol → MultiIndex columns (symbol, field). 1 Symbol → flat OHLCV.
-    if multi:
+def _last_close(df: pd.DataFrame, symbol: str) -> float | None:
+    # With group_by="ticker", yfinance returns (symbol, field) MultiIndex
+    # columns, even for a single Symbol in 1.6.0. Older versions returned flat
+    # OHLCV for one Symbol, so decide by the frame's shape, not the count.
+    if isinstance(df.columns, pd.MultiIndex):
         if symbol not in df.columns.get_level_values(0):
             return None
         sub = df[symbol]
@@ -134,7 +137,10 @@ def _last_close(df, symbol: str, multi: bool) -> float | None:
     # or delisted Symbols: treat it as unpriced rather than throwing.
     if "Close" not in sub.columns:
         return None
-    closes = sub["Close"].dropna()
+    closes = sub["Close"]
+    if not isinstance(closes, pd.Series):
+        return None
+    closes = closes.dropna()
     if closes.empty:
         return None
     return float(closes.iloc[-1])
@@ -160,7 +166,7 @@ def _fetch_chunk(symbols: list[str]) -> dict[str, QuoteResult]:
     if df is not None and not df.empty:
         for symbol in symbols:
             try:
-                price = _last_close(df, symbol, multi=len(symbols) > 1)
+                price = _last_close(df, symbol)
             except Exception:
                 logger.exception("Failed to extract quote for %s", symbol)
                 price = None

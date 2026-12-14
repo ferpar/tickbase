@@ -26,6 +26,9 @@ class FakeYahoo:
 
     `prices` maps Symbol → last close (NaN for a Symbol Yahoo lists but can't
     price). Symbols absent from `prices` are missing from the download frame.
+    Like yfinance 1.6.0 with group_by="ticker", the frame has (symbol, field)
+    MultiIndex columns even for one Symbol; `flat_single` mimics older
+    versions, which returned flat OHLCV columns for a single Symbol.
     """
 
     def __init__(self, prices: dict[str, float], currencies: dict[str, str]):
@@ -34,6 +37,7 @@ class FakeYahoo:
         self.download_calls: list[list[str]] = []
         self.currency_calls: list[str] = []
         self.download_error: Exception | None = None
+        self.flat_single = False
 
     def download(self, tickers, **kwargs):
         symbols = list(tickers)
@@ -44,7 +48,7 @@ class FakeYahoo:
         known = [s for s in symbols if s in self.prices]
         if not known:
             return pd.DataFrame()
-        if len(symbols) == 1:
+        if len(symbols) == 1 and self.flat_single:
             return pd.DataFrame({"Open": [1.0], "Close": [self.prices[symbols[0]]]}, index=index)
         columns = pd.MultiIndex.from_tuples(
             [(s, field) for s in known for field in ("Open", "Close")]
