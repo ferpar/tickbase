@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from tickbase import __version__
-from tickbase.api import bars, instruments, quotes, status
+from tickbase.api import bars, instruments, quotes, splits, status
 from tickbase.auth import configured_apps
 from tickbase.queue import app as queue_app
 
@@ -31,3 +31,4 @@ app.include_router(status.router, prefix="/v1", tags=["status"])
 app.include_router(quotes.router, prefix="/v1", tags=["quotes"])
 app.include_router(instruments.router, prefix="/v1", tags=["instruments"])
 app.include_router(bars.router, prefix="/v1", tags=["bars"])
+app.include_router(splits.router, prefix="/v1", tags=["splits"])

@@ -5,6 +5,7 @@ on the `tickbase` branch; `alembic/env.py` autogenerates against `metadata`.
   (tracked or not: facts lookups store what they find).
 - `daily_bars`: one row per finished session, keyed by (Symbol, date), so
   every write is an idempotent upsert (ADR 0001).
+- `splits`: Split events, stored from every bar fetch, keyed by (Symbol, date).
 - `tracked_instruments`: what Apps asked Tickbase to keep fresh, and from when.
   A row may exist before its Instrument's facts do (its first load is queued).
 - `tracked_currencies`: currencies Apps asked for FX Rates of (loaded by #4).
@@ -60,6 +61,21 @@ daily_bars = sa.Table(
     # Split- and dividend-adjusted close, for measurement only. ADR 0002.
     sa.Column("adj_close", sa.Double),
     sa.Column("volume", sa.BigInteger),
+)
+
+splits = sa.Table(
+    "splits",
+    metadata,
+    sa.Column(
+        "symbol",
+        SYMBOL,
+        sa.ForeignKey("instruments.symbol", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    # The date the Split takes effect (Yahoo's "Stock Splits" row).
+    sa.Column("date", sa.Date, primary_key=True),
+    # New shares per old share: 2 for 2-for-1, 0.1 for a 1-for-10 reverse split.
+    sa.Column("ratio", sa.Double, nullable=False),
 )
 
 tracked_instruments = sa.Table(

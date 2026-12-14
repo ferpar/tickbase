@@ -38,8 +38,8 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import OperationalError
 
 from tickbase import db, finished_bars, instruments, yahoo
-from tickbase.schema import daily_bars, tracked_instruments
-from tickbase.yahoo import DailyBar
+from tickbase.schema import daily_bars, splits, tracked_instruments
+from tickbase.yahoo import DailyBar, History, Split
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +47,9 @@ logger = logging.getLogger(__name__)
 # a typical first load is one or a few requests, and a crash loses at most
 # one window's work.
 WINDOW_DAYS = 5 * 365
+
+# Rows per INSERT statement, well under Postgres' 65535 bind parameters.
+INSERT_CHUNK_ROWS = 1000
 
 # First key of the two-key advisory lock, so Tickbase's per-Symbol locks
 # can't collide with other advisory locks in the database.
@@ -128,11 +131,8 @@ def windows(start: date, end: date, newest_first: bool, size_days: int | None = 
     return out
 
 
-def upsert_bars(conn: Connection, symbol: str, bars: list[DailyBar]) -> int:
-    """Insert or overwrite bars by (Symbol, date). Not committed."""
-    if not bars:
-        return 0
-    rows = [
+def _bar_rows(symbol: str, bars: list[DailyBar]) -> list[dict]:
+    return [
         {
             "symbol": symbol,
             "date": b.date,
@@ -145,14 +145,44 @@ def upsert_bars(conn: Connection, symbol: str, bars: list[DailyBar]) -> int:
         }
         for b in bars
     ]
-    stmt = pg_insert(daily_bars).values(rows)
+
+
+def _chunks(rows: list[dict]) -> Iterator[list[dict]]:
+    for i in range(0, len(rows), INSERT_CHUNK_ROWS):
+        yield rows[i : i + INSERT_CHUNK_ROWS]
+
+
+def upsert_bars(conn: Connection, symbol: str, bars: list[DailyBar]) -> int:
+    """Insert or overwrite bars by (Symbol, date). Not committed."""
+    rows = _bar_rows(symbol, bars)
+    for chunk in _chunks(rows):
+        stmt = pg_insert(daily_bars).values(chunk)
+        conn.execute(
+            stmt.on_conflict_do_update(
+                index_elements=[daily_bars.c.symbol, daily_bars.c.date],
+                set_={c: stmt.excluded[c] for c in ("open", "high", "low", "close", "adj_close", "volume")},
+            )
+        )
+    return len(rows)
+
+
+def upsert_splits(conn: Connection, symbol: str, found: list[Split]) -> int:
+    """Insert or overwrite Splits by (Symbol, date). Not committed."""
+    if not found:
+        return 0
+    stmt = pg_insert(splits).values([{"symbol": symbol, "date": s.date, "ratio": s.ratio} for s in found])
     conn.execute(
         stmt.on_conflict_do_update(
-            index_elements=[daily_bars.c.symbol, daily_bars.c.date],
-            set_={c: stmt.excluded[c] for c in ("open", "high", "low", "close", "adj_close", "volume")},
+            index_elements=[splits.c.symbol, splits.c.date], set_={"ratio": stmt.excluded.ratio}
         )
     )
-    return len(rows)
+    return len(found)
+
+
+def store_history(conn: Connection, symbol: str, history: History) -> int:
+    """Upsert a fetch's bars and Splits. Not committed."""
+    upsert_splits(conn, symbol, history.splits)
+    return upsert_bars(conn, symbol, history.bars)
 
 
 def stored_bounds(conn: Connection, symbol: str) -> tuple[date | None, date | None]:
@@ -201,8 +231,8 @@ def _fill(conn: Connection, symbol: str, gap: tuple[date, date], newest_first: b
     stored = 0
     for start, end in windows(gap[0], gap[1], newest_first):
         # No transaction is open during the provider call.
-        bars = yahoo.fetch_daily_bars(symbol, start, end)
-        stored += upsert_bars(conn, symbol, bars)
+        history = yahoo.fetch_history(symbol, start, end)
+        stored += store_history(conn, symbol, history)
         conn.commit()
     return stored
 

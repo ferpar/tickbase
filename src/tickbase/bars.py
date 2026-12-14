@@ -9,6 +9,7 @@ from datetime import date
 from typing import Literal
 
 import sqlalchemy as sa
+from sqlalchemy import Connection
 
 from tickbase import db, finished_bars, tracking
 from tickbase.schema import daily_bars, tracked_instruments
@@ -37,31 +38,50 @@ class BarsResult:
     series: dict[str, Series]
 
 
+def statuses(conn: Connection, symbols: list[str]) -> dict[str, Status]:
+    """Each Symbol's status (see `Status`), for any read of stored data."""
+    tracked = {
+        row.symbol: row
+        for row in conn.execute(
+            sa.select(
+                tracked_instruments.c.symbol,
+                tracked_instruments.c.since,
+                tracked_instruments.c.loaded_since,
+            ).where(tracked_instruments.c.symbol.in_(symbols))
+        )
+    }
+    latest: dict[str, date] = {}
+    if tracked:
+        latest = dict(
+            conn.execute(
+                sa.select(daily_bars.c.symbol, sa.func.max(daily_bars.c.date))
+                .where(daily_bars.c.symbol.in_(list(tracked)))
+                .group_by(daily_bars.c.symbol)
+            ).all()
+        )
+    today = finished_bars.today()
+    out: dict[str, Status] = {}
+    for symbol in symbols:
+        row = tracked.get(symbol)
+        if row is None:
+            out[symbol] = "untracked"
+        elif row.loaded_since is None:
+            out[symbol] = "pending"
+        elif tracking.is_stale(latest.get(symbol), row.since, today):
+            out[symbol] = "stale"
+        else:
+            out[symbol] = "ok"
+    return out
+
+
 def query(symbols: list[str], since: date, until: date | None, fields: list[Field]) -> BarsResult:
     """Stored bars of each Symbol (already normalized) dated `since`..`until`
     (inclusive; open-ended without `until`), one list per field."""
     with db.engine().connect() as conn:
-        tracked = {
-            row.symbol: row
-            for row in conn.execute(
-                sa.select(
-                    tracked_instruments.c.symbol,
-                    tracked_instruments.c.since,
-                    tracked_instruments.c.loaded_since,
-                ).where(tracked_instruments.c.symbol.in_(symbols))
-            )
-        }
-        known = list(tracked)
-        latest: dict[str, date] = {}
+        status = statuses(conn, symbols)
+        known = [s for s in symbols if status[s] != "untracked"]
         rows = []
         if known:
-            latest = dict(
-                conn.execute(
-                    sa.select(daily_bars.c.symbol, sa.func.max(daily_bars.c.date))
-                    .where(daily_bars.c.symbol.in_(known))
-                    .group_by(daily_bars.c.symbol)
-                ).all()
-            )
             conditions = [daily_bars.c.symbol.in_(known), daily_bars.c.date >= since]
             if until is not None:
                 conditions.append(daily_bars.c.date <= until)
@@ -71,20 +91,7 @@ def query(symbols: list[str], since: date, until: date | None, fields: list[Fiel
                 .order_by(daily_bars.c.symbol, daily_bars.c.date)
             ).all()
 
-    today = finished_bars.today()
-    series: dict[str, Series] = {}
-    for symbol in symbols:
-        row = tracked.get(symbol)
-        if row is None:
-            status: Status = "untracked"
-        elif row.loaded_since is None:
-            status = "pending"
-        elif tracking.is_stale(latest.get(symbol), row.since, today):
-            status = "stale"
-        else:
-            status = "ok"
-        series[symbol] = Series(status=status, columns={f: [] for f in fields})
-
+    series = {symbol: Series(status=status[symbol], columns={f: [] for f in fields}) for symbol in symbols}
     as_of: date | None = None
     for row in rows:
         s = series[row.symbol]
