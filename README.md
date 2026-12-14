@@ -35,6 +35,82 @@ Content-Type: application/json
 - `currency` can be `null` if Yahoo's metadata lookup failed.
 - At most 500 Symbols per request (`422` beyond that).
 
+### `POST /v1/instruments/track`
+
+Tell Tickbase to keep Instruments (and currencies) fresh from a date. Tracking never expires; `since` only ever moves earlier, and tracking a known Symbol with an earlier `since` extends its history backwards.
+
+```http
+POST /v1/instruments/track
+
+{"symbols": ["SAN.MC", "^GSPC", "NOPE"], "currencies": ["EUR"], "since": "2020-01-01"}
+```
+
+```json
+{
+  "symbols": {
+    "SAN.MC": {"status": "ready"},
+    "^GSPC": {"status": "queued"},
+    "NOPE": {"status": "not_found"}
+  },
+  "currencies": {"EUR": {"status": "tracked"}}
+}
+```
+
+- `ready`: its history from `since` is stored and readable now. `queued`: a background job loads it; read it later (`bars/query` reports it `pending` until then). `not_found`: Yahoo doesn't know the Symbol, and it is not tracked.
+- The first 3 Symbols that need a load are loaded before the call returns; the rest are queued, so tracking many Symbols returns quickly. A Symbol whose inline load fails (Yahoo error, or another loader holding it for over 30 s) is queued instead.
+- Only finished sessions are stored (dated before today in UTC).
+- Currencies are recorded as tracked (case is kept: `GBp` is pence); their FX Rates are loaded by a later release (tickbase#4).
+- At most 500 Symbols and 100 currencies per request.
+
+### `POST /v1/bars/query`
+
+Stored Daily Bars for many Symbols in one call, one list per field. **It never calls Yahoo**: only `track` loads data.
+
+```http
+POST /v1/bars/query
+
+{"symbols": ["SAN.MC", "AAPL"], "since": "2026-12-08", "until": "2026-12-09", "fields": ["close", "adj_close"]}
+```
+
+```json
+{
+  "as_of": "2026-12-09",
+  "bars": {
+    "SAN.MC": {"status": "ok", "date": ["2026-12-08", "2026-12-09"], "close": [10.21, 10.34], "adj_close": [10.21, 10.34]},
+    "AAPL": {"status": "untracked", "date": [], "close": [], "adj_close": []}
+  }
+}
+```
+
+- `fields`: any of `open`, `high`, `low`, `close`, `adj_close`, `volume`. `close` is the raw close (split-adjusted, not dividend-adjusted); `adj_close` is split- and dividend-adjusted (AsisTrader ADR 0002).
+- `since` and `until` are inclusive; without `until` the range is open-ended.
+- `status`: `ok`; `untracked` (no App tracks it; track it, then read again); `pending` (tracked, first load not finished; bars may be partial); `stale` (no new bars for about 10 trading days).
+- `as_of` is the date of the last finished session included, across all Symbols (`null` when there are no bars).
+- At most 500 Symbols per request.
+
+### `GET /v1/instruments?symbols=SAN.MC,^GSPC`
+
+Instrument facts, for any Symbol (tracked or not). Stored facts are served from the database; others are looked up on Yahoo and stored. At most 100 Symbols.
+
+```json
+{
+  "instruments": {
+    "SAN.MC": {"name": "BANCO SANTANDER S.A.", "currency": "EUR", "type": "stock", "listing_country": "ES", "price_hint": 2}
+  },
+  "errors": {"NOPE": {"error": "not_found"}}
+}
+```
+
+`type` is `stock`, `etf`, `index`, `mutualfund`, `currency`, `cryptocurrency`, `future`, ... `listing_country` is the venue's country, not the company's. `error` is `not_found` or `fetch_failed` (retrying may help).
+
+### `GET /v1/instruments/search?q=&type=&limit=`
+
+Live symbol search on Yahoo. `type` (repeatable) keeps only those types: `type=index` for benchmarks, `type=stock&type=etf` for tradables. `limit` defaults to 10 (max 25). A Yahoo failure is a `502`.
+
+```json
+{"results": [{"symbol": "^GSPC", "name": "S&P 500", "exchange": "SNP", "type": "index"}]}
+```
+
 ### `GET /v1/status`
 
 Health, **without** authentication, so Docker and Coolify health checks need no key. It reveals nothing beyond the version and whether the queue is reachable. Always `200` while the api is up:

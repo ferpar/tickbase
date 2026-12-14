@@ -1,8 +1,11 @@
 """Alembic environment.
 
-Tickbase has no tables of its own yet; `target_metadata` gets the SQLAlchemy
-metadata once the first models land (tickbase#2). procrastinate's tables come
-from its own revision branch and are excluded from autogenerate.
+Autogenerate compares against `tickbase.schema.metadata`. procrastinate's
+tables come from its own revision branch and are excluded from autogenerate.
+
+The URL comes from DATABASE_URL. A caller can instead hand over an open
+connection in `config.attributes["connection"]` (the test suite does, to
+migrate its own database).
 """
 
 from logging.config import fileConfig
@@ -11,15 +14,18 @@ from alembic import context
 from sqlalchemy import engine_from_config, pool
 
 from tickbase.config import get_settings
+from tickbase.schema import metadata
 
 config = context.config
 
-if config.config_file_name is not None:
+# The test suite migrates in-process and keeps its own logging setup.
+if config.config_file_name is not None and config.attributes.get("configure_logger", True):
     fileConfig(config.config_file_name)
 
-config.set_main_option("sqlalchemy.url", get_settings().sqlalchemy_url)
+if config.attributes.get("connection") is None:
+    config.set_main_option("sqlalchemy.url", get_settings().sqlalchemy_url)
 
-target_metadata = None
+target_metadata = metadata
 
 
 def include_name(name, type_, parent_names) -> bool:
@@ -41,20 +47,28 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
+def _run(connection) -> None:
+    context.configure(
+        connection=connection,
+        target_metadata=target_metadata,
+        include_name=include_name,
+    )
+    with context.begin_transaction():
+        context.run_migrations()
+
+
 def run_migrations_online() -> None:
+    given = config.attributes.get("connection")
+    if given is not None:
+        _run(given)
+        return
     connectable = engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
     )
     with connectable.connect() as connection:
-        context.configure(
-            connection=connection,
-            target_metadata=target_metadata,
-            include_name=include_name,
-        )
-        with context.begin_transaction():
-            context.run_migrations()
+        _run(connection)
 
 
 if context.is_offline_mode():

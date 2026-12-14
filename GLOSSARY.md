@@ -23,6 +23,9 @@ A currency's daily close against USD.
 **Tracked Instrument**:
 An Instrument an app asked Tickbase to keep fresh from a given date.
 
+**First load**:
+Loading a newly Tracked Instrument's history from its `since`. Until it finishes, the Instrument is *pending*.
+
 **Stale**:
 A Tracked Instrument that has received no new Daily Bars for about 10 trading days.
 
