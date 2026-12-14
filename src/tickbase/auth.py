@@ -95,6 +95,15 @@ def require_app(key: Annotated[str | None, Depends(_header)]) -> str:
 CurrentApp = Annotated[str, Depends(require_app)]
 
 
+def optional_app(key: Annotated[str | None, Depends(_header)]) -> str | None:
+    """FastAPI dependency for open routes that show more to Apps: the calling
+    App's name, or None for a missing or unknown key (never 401)."""
+    return identify_app(key, configured_apps())
+
+
+OptionalApp = Annotated[str | None, Depends(optional_app)]
+
+
 def _main(argv: list[str]) -> int:
     if len(argv) != 1:
         print("usage: python -m tickbase.auth <app-name>", file=sys.stderr)
