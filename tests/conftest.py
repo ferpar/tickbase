@@ -74,7 +74,8 @@ class FakeYahoo:
     mimics older versions, which returned flat OHLCV columns for one Symbol.
 
     History: every weekday from the Symbol's `listed` date has a bar, up to
-    and including `today` (whose bar is unfinished, as Yahoo's live bar is).
+    and including `today` (whose bar is unfinished, as Yahoo's live bar is),
+    or up to its `last_traded` date. `history_errors` fails one Symbol.
     Close is `fake_close(day)`, Adj Close 90% of it. Like yfinance, a range
     with no bars raises YFPricesMissingError and an unknown Symbol
     YFTzMissingError (the code under test passes raise_errors=True).
@@ -97,6 +98,8 @@ class FakeYahoo:
             "^GSPC": date(1990, 1, 2),
             "NEWCO": date(2026, 11, 2),  # listed recently
         }
+        # The last session a Symbol traded (no bars after it: halted, delisted).
+        self.last_traded: dict[str, date] = {}
         self.infos: dict[str, dict] = {
             "SAN.MC": {"quoteType": "EQUITY", "shortName": "Banco Santander", "currency": "EUR",
                        "market": "es_market", "priceHint": 3},
@@ -118,6 +121,8 @@ class FakeYahoo:
         self.info_calls: list[str] = []
         self.search_calls: list[str] = []
         self.history_error: Exception | None = None
+        # Per-Symbol history failures (a Symbol Yahoo keeps failing on).
+        self.history_errors: dict[str, Exception] = {}
         self.search_error: Exception | None = None
         # Fail every history call after this many have succeeded (a crash mid-load).
         self.fail_history_after: int | None = None
@@ -148,7 +153,8 @@ class FakeYahoo:
 
     def history_frame(self, symbol: str, start: date, end_exclusive: date) -> pd.DataFrame:
         first = max(start, self.listed[symbol])
-        days = weekdays(first, min(end_exclusive - timedelta(days=1), self.today))
+        last = min(end_exclusive - timedelta(days=1), self.today, self.last_traded.get(symbol, date.max))
+        days = weekdays(first, last)
         closes = [fake_close(d) for d in days]
         index = pd.DatetimeIndex([pd.Timestamp(d) for d in days]).tz_localize("Europe/Madrid")
         return pd.DataFrame(
@@ -174,6 +180,8 @@ class FakeYahoo:
             time.sleep(self.history_delay)
         if self.history_error is not None:
             raise self.history_error
+        if symbol in self.history_errors:
+            raise self.history_errors[symbol]
         if self.fail_history_after is not None and succeeded >= self.fail_history_after:
             raise ConnectionError("worker killed")
         if symbol not in self.listed:
@@ -258,7 +266,10 @@ def auth_headers():
 
 # --- Postgres -------------------------------------------------------------
 
-TABLES = ("daily_bars", "instruments", "tracked_instruments", "tracked_currencies")
+TABLES = (
+    "daily_bars", "instruments", "tracked_instruments", "tracked_currencies",
+    "nightly_runs", "nightly_run_symbols",
+)
 
 
 def _ensure_database(url: sa.URL) -> None:

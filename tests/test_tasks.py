@@ -1,12 +1,18 @@
 from tickbase.queue import app as queue_app
 
 
-def test_worker_knows_the_maintenance_tasks():
+def test_worker_knows_the_periodic_tasks():
     queue_app.perform_import_paths()
     assert "tickbase.tasks.retry_stalled_jobs" in queue_app.tasks
     assert "tickbase.tasks.prune_finished_jobs" in queue_app.tasks
-    periodic = {t.task.name for t in queue_app.periodic_registry.periodic_tasks.values()}
-    assert periodic == {"tickbase.tasks.retry_stalled_jobs", "tickbase.tasks.prune_finished_jobs"}
+    periodic = {t.task.name: t.cron for t in queue_app.periodic_registry.periodic_tasks.values()}
+    assert periodic == {
+        "tickbase.tasks.retry_stalled_jobs": "*/10 * * * *",
+        "tickbase.tasks.prune_finished_jobs": "30 3 * * *",
+        # 01:00 UTC, Tuesday to Saturday.
+        "tickbase.tasks.nightly_sync": "0 1 * * 2-6",
+    }
+    assert queue_app.tasks["tickbase.tasks.nightly_sync"].queueing_lock == "nightly_sync"
 
 
 def test_sync_instrument_retries_with_backoff():
