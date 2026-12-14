@@ -17,11 +17,23 @@ _Avoid_: candle, row
 The latest price of an Instrument, possibly mid-session. It is never stored.
 _Avoid_: live price, current price
 
+**Split**:
+A corporate action that changes an Instrument's number of shares by a ratio (new shares per old share: 2 for 2-for-1, 0.1 for a 1-for-10 reverse split) from a date. Stored closes are already split-adjusted.
+_Avoid_: stock split event, corporate action (which also covers dividends)
+
+**Restatement**:
+Re-fetching an Instrument's whole stored range and replacing it in one transaction, because a new Split or a dividend changed every earlier bar's price basis at the provider. All or nothing: never half-restated.
+_Avoid_: backfill, refresh
+
 **FX Rate**:
-A currency's daily close against USD.
+A currency's daily close against USD (USD per unit), from the provider's `<CCY>USD=X` pair. USD is the anchor (always 1); a sub-unit currency such as GBp (1 GBP = 100 GBp) has no pair of its own and is derived from its parent.
+_Avoid_: exchange rate table, forex price
 
 **Tracked Instrument**:
 An Instrument an app asked Tickbase to keep fresh from a given date.
+
+**Tracked currency**:
+A currency whose FX Rates Tickbase keeps fresh from a given date: asked for by an App, or the currency of a Tracked Instrument (from that Instrument's date). Sub-units are tracked as their parent.
 
 **First load**:
 Loading a newly Tracked Instrument's history from its `since`. Until it finishes, the Instrument is *pending*.
@@ -30,7 +42,7 @@ Loading a newly Tracked Instrument's history from its `since`. Until it finishes
 A Tracked Instrument that has received no new Daily Bars for about 10 trading days. The Nightly Run checks it about weekly instead of nightly; its history is never deleted.
 
 **Nightly Run**:
-The nightly refresh, around 01:00 UTC from Tuesday to Saturday: one sync job per Tracked Instrument fills the gap up to the last finished session.
+The nightly refresh, around 01:00 UTC from Tuesday to Saturday: one sync job per Tracked Instrument and per tracked currency fills the gap up to the last finished session.
 _Avoid_: cron, batch
 
 **App**:
