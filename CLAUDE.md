@@ -10,8 +10,11 @@ Tickbase is the market-data service extracted from AsisTrader so several apps (l
 
 ```bash
 uv venv --python 3.12 && uv pip install -e ".[dev]"   # Install (venv in .venv/)
-.venv/bin/pytest                                        # Run all tests (no network, no database)
+.venv/bin/pytest                                        # Run all tests (no network; Postgres tests skip if the dev db is down)
 .venv/bin/pytest tests/test_quotes.py -k "test_name"    # Single test
+
+# Dev Postgres alone (for the storage tests, which use their own tickbase_test database)
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d tickbase-db
 
 # Full stack (api + worker + Postgres), api on localhost:8010, db on localhost:5433
 APP_KEYS=... docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
@@ -28,20 +31,27 @@ APP_KEYS=... docker compose -f docker-compose.yml -f docker-compose.dev.yml up -
 ## Architecture (`src/tickbase/`)
 
 - `main.py`: the FastAPI app. All routes live under `/v1`. Its lifespan validates `APP_KEYS` and opens the procrastinate app.
-- `api/`: one router per capability (`quotes.py`, `status.py`). Request/response models live next to their route.
+- `api/`: one router per capability (`quotes.py`, `instruments.py` for search, facts and `track`, `bars.py` for `bars/query`, `status.py`). Request/response models live next to their route. Routes that defer jobs are `async` (deferring runs on the event loop) and push blocking work to the threadpool.
 - `auth.py`: per-App keys. `APP_KEYS=name:sha256hex,...`; Apps send the key in `X-App-Key`. Protect a route with the `CurrentApp` dependency. `/v1/status` is deliberately open.
+- `yahoo.py`: the provider. Instrument facts (`.info`), Daily Bar history (`Ticker.history(auto_adjust=False, raise_errors=True)`) and search (`yf.Search`). A failed call raises `ProviderError`; an empty range returns `[]`, so a failure is never mistaken for "no bars". Everything but Quotes reaches Yahoo through here.
 - `quotes.py`: Quotes via `yf.download(period="1d")` in chunks of 30, a 60 s process-local cache of valid results, currency via `fast_info` (cached 24 h). Ported from AsisTrader's `ticker_service.get_batch_prices`. Quotes are never stored.
+- `finished_bars.py`: the clock (`today()`, stubbed in tests) and the finished-sessions rule: a bar is stored only if dated before today in UTC.
+- `schema.py`: the tables (SQLAlchemy Core): `instruments` (facts), `daily_bars` (PK Symbol + date), `tracked_instruments` (`since`, `loaded_since`), `tracked_currencies`. `db.py`: the lazily created engine.
+- `tracking.py`: `track`'s logic. `record` upserts tracking and returns the Symbols that need a load; `load_inline` loads one for the request. Also the Stale rule.
+- `sync.py`: `sync_instrument`, the one loader used by the inline path and the job. Recomputes gaps from stored bounds and `loaded_since` (`plan_gaps`), fetches in windows committed one by one growing outward from what's stored, and holds a per-Symbol advisory lock (`symbol_lock`) for the whole run. Restatement (tickbase#3/#4) hooks in here.
+- `instruments.py`: stored facts, with live lookup (and storing) for Symbols not stored yet. `bars.py`: the `bars/query` read; never calls the provider.
 - `queue.py`: the procrastinate `App` (PsycopgConnector on `DATABASE_URL`), shared by api and worker; `DEFAULT_RETRY` is the backoff for sync tasks.
-- `tasks.py`: worker tasks. Today only queue maintenance (re-queue stalled jobs every 10 min, prune old finished jobs nightly).
+- `tasks.py`: worker tasks. `sync_instrument` (queued by `track` with a per-Symbol queueing lock, `DEFAULT_RETRY`), and queue maintenance (re-queue stalled jobs every 10 min, prune old finished jobs nightly).
 - `config.py`: pydantic-settings (`DATABASE_URL`, `APP_KEYS`).
-- `alembic/`: two revision branches, `tickbase` (ours, `alembic/versions/`) and `procrastinate` (bundled with the library). Always upgrade with `heads`. Autogenerate ignores `procrastinate_*` tables.
+- `alembic/`: two revision branches, `tickbase` (ours, `alembic/versions/`) and `procrastinate` (bundled with the library). Always upgrade with `heads`. Autogenerate compares against `schema.metadata` and ignores `procrastinate_*` tables.
 
 Deployment: `docker-compose.yml` has `tickbase-db`, `tickbase-api` (applies migrations, then uvicorn) and `tickbase-worker` (same image, `procrastinate ... worker`, concurrency 1). Services are `tickbase-`-prefixed because they share DNS with other resources on Coolify's predefined network. Nothing is published; `docker-compose.dev.yml` publishes ports for local use. Coolify steps are in `README.md`.
 
 ## Rules
 
 - Background jobs follow the job-safety rules in `docs/adr/0001-procrastinate-for-background-jobs.md`: the database is the checkpoint; jobs recompute their own gaps and upsert by (Symbol, date); restatement is all or nothing.
-- Tests never hit Yahoo or Postgres: stub yfinance with the `yahoo` fixture and the queue with procrastinate's `InMemoryConnector` (`queue_connector` fixture), see `tests/conftest.py`.
+- Tests never hit Yahoo: stub yfinance with the `yahoo` fixture (a fake with history, facts and search) and the queue with procrastinate's `InMemoryConnector` (`queue_connector` fixture); pin the clock with `clock`. See `tests/conftest.py`.
+- Keep tests DB-free where the logic allows (gap planning, parsing, validation, auth). Anything about storage (upserts, advisory locks, tracking, `bars/query`) uses the `database` fixture: a real Postgres (`tickbase_test` on the dev server at :5433, created and migrated on first use, truncated per test), because upserts and advisory locks are Postgres behaviour a substitute wouldn't test. Those tests skip when Postgres is unreachable; set `TEST_REQUIRE_POSTGRES=1` to make that a failure.
 - Pin dependency versions in `pyproject.toml`.
 - Memory: the host has 2 GB. Keep `WEB_CONCURRENCY=1`, `MALLOC_ARENA_MAX=2` and worker concurrency 1 unless the host grows.
 
