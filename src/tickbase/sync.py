@@ -16,9 +16,11 @@ Follows the job-safety rules of ADR 0001:
   the whole run, by the inline path of `track` and by the job alike. Whoever
   waits for it recomputes the gaps afterwards and finds nothing left to fetch.
 
+The Nightly Run (`tickbase.nightly`) queues the same `sync_instrument` job for
+every Tracked Instrument, so the forward gap is filled every night.
+
 Not here yet: restatement when new bars bring a Split or a dividend (ADR 0002,
-tickbase#3/#4) belongs in `_fill` for the forward gap; the nightly fan-out
-(tickbase#3) queues the same `sync_instrument` job.
+tickbase#4) belongs in `_fill` for the forward gap.
 """
 
 from __future__ import annotations
@@ -55,6 +57,11 @@ Outcome = Literal["ready", "not_found", "untracked"]
 
 class SymbolBusy(Exception):
     """Another loader held the Symbol's lock for longer than we would wait."""
+
+
+class SymbolUnknown(Exception):
+    """The provider said it doesn't know the Symbol, but the caller asked not
+    to untrack it on that one answer (see `sync_instrument`)."""
 
 
 @dataclass(frozen=True)
@@ -200,15 +207,21 @@ def _fill(conn: Connection, symbol: str, gap: tuple[date, date], newest_first: b
     return stored
 
 
-def sync_instrument(symbol: str, lock_timeout_seconds: float) -> Outcome:
+def sync_instrument(symbol: str, lock_timeout_seconds: float, untrack_unknown: bool = True) -> Outcome:
     """Bring a Tracked Instrument's stored history in line with its tracking.
 
     Loads its facts if they aren't stored, fills the backward gap down to its
     `since`, then the forward gap up to the last finished session. Returns
-    `not_found` (and stops tracking it) if the provider doesn't know the
-    Symbol, `untracked` if nothing tracks it. Raises `SymbolBusy` if another
-    loader holds it past the timeout, and `yahoo.ProviderError` if a fetch
-    fails; whatever was committed before stays, and a rerun resumes from it.
+    `untracked` if nothing tracks it. Raises `SymbolBusy` if another loader
+    holds it past the timeout, and `yahoo.ProviderError` if a fetch fails;
+    whatever was committed before stays, and a rerun resumes from it.
+
+    The provider not knowing the Symbol is only ever asked about while its
+    facts aren't stored (a Symbol with facts is never untracked here). Then,
+    with `untrack_unknown`, it stops tracking it and returns `not_found`;
+    without, it raises `SymbolUnknown` and changes nothing. Yahoo sometimes
+    answers a real Symbol with empty facts, so a job passes False until its
+    last attempt: one empty answer never untracks a Symbol.
     """
     with db.engine().connect() as conn, symbol_lock(conn, symbol, lock_timeout_seconds):
         tracked = conn.execute(
@@ -224,6 +237,8 @@ def sync_instrument(symbol: str, lock_timeout_seconds: float) -> Outcome:
         if not known:
             facts = yahoo.fetch_facts(symbol)
             if facts is None:
+                if not untrack_unknown:
+                    raise SymbolUnknown(symbol)
                 logger.info("Provider doesn't know %s; no longer tracking it", symbol)
                 conn.execute(sa.delete(tracked_instruments).where(tracked_instruments.c.symbol == symbol))
                 conn.commit()
