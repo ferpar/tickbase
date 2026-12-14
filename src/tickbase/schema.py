@@ -1,0 +1,93 @@
+"""Tickbase's tables (SQLAlchemy Core). Migrations live in `alembic/versions/`
+on the `tickbase` branch; `alembic/env.py` autogenerates against `metadata`.
+
+- `instruments`: Instrument facts, one row per Symbol Tickbase has looked up
+  (tracked or not: facts lookups store what they find).
+- `daily_bars`: one row per finished session, keyed by (Symbol, date), so
+  every write is an idempotent upsert (ADR 0001).
+- `tracked_instruments`: what Apps asked Tickbase to keep fresh, and from when.
+  A row may exist before its Instrument's facts do (its first load is queued).
+- `tracked_currencies`: currencies Apps asked for FX Rates of (loaded by #4).
+"""
+
+import sqlalchemy as sa
+
+metadata = sa.MetaData()
+
+# Long enough for any Yahoo symbol (e.g. "BRK-B", "^GSPC", "EURUSD=X").
+SYMBOL = sa.String(32)
+
+instruments = sa.Table(
+    "instruments",
+    metadata,
+    sa.Column("symbol", SYMBOL, primary_key=True),
+    sa.Column("name", sa.Text),
+    # ISO code as Yahoo reports it; case matters (GBp is pence, GBP pounds).
+    sa.Column("currency", sa.String(8)),
+    # stock, etf, index, mutualfund, currency, cryptocurrency, future, ...
+    sa.Column("instrument_type", sa.String(32)),
+    # The listing venue's country (ISO 3166 alpha-2), not the company's domicile.
+    sa.Column("listing_country", sa.String(2)),
+    # Decimals Yahoo uses to display prices.
+    sa.Column("price_hint", sa.Integer),
+    sa.Column(
+        "facts_updated_at",
+        sa.DateTime(timezone=True),
+        nullable=False,
+        server_default=sa.func.now(),
+    ),
+)
+
+daily_bars = sa.Table(
+    "daily_bars",
+    metadata,
+    sa.Column(
+        "symbol",
+        SYMBOL,
+        sa.ForeignKey("instruments.symbol", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    sa.Column("date", sa.Date, primary_key=True),
+    sa.Column("open", sa.Double),
+    sa.Column("high", sa.Double),
+    sa.Column("low", sa.Double),
+    # Raw close: Yahoo's Close with auto_adjust=False, split-adjusted but not
+    # dividend-adjusted. For execution (SL/TP, Portfolio values). ADR 0002.
+    sa.Column("close", sa.Double),
+    # Split- and dividend-adjusted close, for measurement only. ADR 0002.
+    sa.Column("adj_close", sa.Double),
+    sa.Column("volume", sa.BigInteger),
+)
+
+tracked_instruments = sa.Table(
+    "tracked_instruments",
+    metadata,
+    # No foreign key: tracking is recorded before the facts are loaded.
+    sa.Column("symbol", SYMBOL, primary_key=True),
+    # The earliest date any App asked for. Only ever moves earlier.
+    sa.Column("since", sa.Date, nullable=False),
+    # The `since` the last completed backward load reached: every bar the
+    # provider has from here up to the earliest stored bar is stored. Null
+    # until the first load completes. Lets gap detection skip ranges the
+    # provider has no bars for (before an IPO, holidays) instead of asking again.
+    sa.Column("loaded_since", sa.Date),
+    sa.Column(
+        "tracked_at",
+        sa.DateTime(timezone=True),
+        nullable=False,
+        server_default=sa.func.now(),
+    ),
+)
+
+tracked_currencies = sa.Table(
+    "tracked_currencies",
+    metadata,
+    sa.Column("currency", sa.String(8), primary_key=True),
+    sa.Column("since", sa.Date, nullable=False),
+    sa.Column(
+        "tracked_at",
+        sa.DateTime(timezone=True),
+        nullable=False,
+        server_default=sa.func.now(),
+    ),
+)
