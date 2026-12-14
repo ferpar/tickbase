@@ -1,4 +1,5 @@
-"""Gap planning, windows and staleness: pure functions, no database."""
+"""Gap planning, windows, staleness and which Instruments a Nightly Run
+queues: pure functions, no database."""
 
 from datetime import date, timedelta
 
@@ -6,6 +7,7 @@ import pytest
 
 from tests.conftest import TODAY
 from tickbase import finished_bars
+from tickbase.nightly import STALE_CHECK_INTERVAL_DAYS, TrackedState, is_due
 from tickbase.sync import Gaps, plan_gaps, windows
 from tickbase.tracking import is_stale
 
@@ -106,3 +108,29 @@ def test_stale_after_about_ten_trading_days():
 def test_stale_without_bars_counts_from_since():
     assert not is_stale(None, date(2026, 12, 7), TODAY)
     assert is_stale(None, date(2026, 1, 1), TODAY)
+
+
+# --- the Nightly Run: which Tracked Instruments are due ----------------------
+
+LONG_AGO = date(2026, 11, 2)  # well over 10 sessions before TODAY
+
+
+def state(loaded_since=date(2020, 1, 1), latest=FRIDAY, last_queued_on=None):
+    return TrackedState("AAPL", date(2020, 1, 1), loaded_since, latest, last_queued_on)
+
+
+def test_a_fresh_instrument_is_due_every_night():
+    assert is_due(state(last_queued_on=YESTERDAY), TODAY)
+
+
+def test_an_instrument_whose_first_load_never_finished_is_always_due():
+    assert is_due(state(loaded_since=None, latest=None, last_queued_on=YESTERDAY), TODAY)
+
+
+@pytest.mark.parametrize(
+    "days_since_queued, due",
+    [(None, True), (1, False), (STALE_CHECK_INTERVAL_DAYS - 1, False), (STALE_CHECK_INTERVAL_DAYS, True)],
+)
+def test_a_stale_instrument_is_due_about_weekly(days_since_queued, due):
+    queued = None if days_since_queued is None else TODAY - timedelta(days=days_since_queued)
+    assert is_due(state(latest=LONG_AGO, last_queued_on=queued), TODAY) is due

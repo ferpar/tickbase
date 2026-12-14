@@ -56,9 +56,9 @@ POST /v1/instruments/track
 }
 ```
 
-- `ready`: its history from `since` is stored and readable now. `queued`: a background job loads it; read it later (`bars/query` reports it `pending` until then). `not_found`: Yahoo doesn't know the Symbol, and it is not tracked.
+- `ready`: its history from `since` is stored and readable now. `queued`: a background job loads it; read it later (`bars/query` reports it `pending` until then). `not_found`: Yahoo doesn't know the Symbol, and it is not tracked. A queued Symbol is untracked only if Yahoo still doesn't know it on the job's last retry (one empty answer from Yahoo is not enough).
 - The first 3 Symbols that need a load are loaded before the call returns; the rest are queued, so tracking many Symbols returns quickly. A Symbol whose inline load fails (Yahoo error, or another loader holding it for over 30 s) is queued instead.
-- Only finished sessions are stored (dated before today in UTC).
+- Only finished sessions are stored (dated before today in UTC). From then on the [Nightly Run](#nightly-run) keeps it fresh.
 - Currencies are recorded as tracked (case is kept: `GBp` is pence); their FX Rates are loaded by a later release (tickbase#4).
 - At most 500 Symbols and 100 currencies per request.
 
@@ -84,7 +84,7 @@ POST /v1/bars/query
 
 - `fields`: any of `open`, `high`, `low`, `close`, `adj_close`, `volume`. `close` is the raw close (split-adjusted, not dividend-adjusted); `adj_close` is split- and dividend-adjusted (AsisTrader ADR 0002).
 - `since` and `until` are inclusive; without `until` the range is open-ended.
-- `status`: `ok`; `untracked` (no App tracks it; track it, then read again); `pending` (tracked, first load not finished; bars may be partial); `stale` (no new bars for about 10 trading days).
+- `status`: `ok`; `untracked` (no App tracks it; track it, then read again); `pending` (tracked, first load not finished; bars may be partial); `stale` (no new bars for about 10 trading days; still tracked and checked weekly, its history is kept).
 - `as_of` is the date of the last finished session included, across all Symbols (`null` when there are no bars).
 - At most 500 Symbols per request.
 
@@ -119,7 +119,49 @@ Health, **without** authentication, so Docker and Coolify health checks need no 
 {"status": "ok", "version": "0.1.0", "queue": "ok"}
 ```
 
-`status` is `degraded` and `queue` is `unavailable` when the database can't be reached or the queue's tables are missing. Later tickets add sync details here; anything that reveals what Apps track should go behind the key.
+`status` is `degraded` and `queue` is `unavailable` when the database can't be reached or the queue's tables are missing.
+
+With a valid App key (`X-App-Key`) it adds the [Nightly Run](#nightly-run)'s state, which reveals what Apps track and so stays behind the key (a missing or wrong key just leaves it out, never `401`):
+
+```json
+{
+  "status": "ok", "version": "0.1.0", "queue": "ok",
+  "nightly": {
+    "last_run": {
+      "started_at": "2026-12-15T01:00:00.12Z", "finished_at": "2026-12-15T01:07:41.03Z",
+      "queued": 270, "succeeded": 269, "failed": 1, "pending": 0,
+      "already_queued": 0, "stale_skipped": 6
+    },
+    "failed": {"XYZ.MC": {"error": "ProviderError: history fetch failed for XYZ.MC: ...", "failed_at": "2026-12-15T01:31:02Z"}},
+    "stale": ["OLD.MC"]
+  }
+}
+```
+
+- `last_run`: the latest run. `queued` jobs so far `succeeded`, `failed` (retries spent) or are `pending` (waiting, running or retrying); `finished_at` is `null` until none is pending. `already_queued`: Symbols whose job was already waiting (from `track` or an earlier run), so nothing new was queued. `stale_skipped`: Stale Instruments not due for their weekly check. `null` before the first run.
+- `failed`: tracked Symbols whose latest nightly job ended failed, with its last error. The next run queues them again; a later success clears them.
+- `stale`: the Stale Instruments.
+
+## Nightly Run
+
+Tracked Instruments stay fresh without any App visiting. At **01:00 UTC, Tuesday to Saturday**, the worker's periodic task `nightly_sync` queues one `sync_instrument` job per Tracked Instrument; the worker then runs them one at a time. Each job fills the gap from what's stored up to the last finished session (a bar is stored once its date is before today in UTC, so at 01:00 UTC the previous weekday's session is finished on every exchange; Sunday and Monday would find nothing new). It also finishes any first load that never completed.
+
+- **Safe to repeat.** Jobs work out their gaps from what's stored and upsert by (Symbol, date), so a job that runs twice or dies halfway is harmless ([ADR 0001](docs/adr/0001-procrastinate-for-background-jobs.md)). A Symbol already waiting in the queue is not queued again (per-Symbol queueing lock).
+- **Failures.** A failing job retries with exponential backoff (6 attempts over about 23 minutes) and then ends `failed`; it shows in `/v1/status` and the next night's run queues it again. A job left `doing` by a dead worker is re-queued within 10 minutes. One failing Symbol never holds up the others.
+- **Stale Instruments** (no new Daily Bars for about 10 trading days, e.g. halted or delisted) are checked about weekly instead of nightly. Nothing is ever deleted: once one gets new bars it is checked nightly again.
+- Not yet: restating a series when a new Split or dividend arrives (tickbase#4), and FX Rates (tickbase#4).
+
+**Trigger a run by hand** (e.g. after downtime over 01:00 UTC), from the worker's container (or a checkout with the venv and `DATABASE_URL`):
+
+```bash
+docker exec <tickbase-worker container> procrastinate --app=tickbase.queue.app defer tickbase.tasks.nightly_sync
+```
+
+It fails with "already a job in the queue with the queueing lock nightly_sync" if a run is still waiting to start (add `--ignore-already-enqueued` to ignore that). Running it again after a run queues only the Symbols not already waiting, so it is always safe. Follow progress in `/v1/status` with an App key:
+
+```bash
+docker exec <asistrader backend container> curl -s -H "X-App-Key: <key>" http://<tickbase-api hostname>:8000/v1/status
+```
 
 ## App keys
 

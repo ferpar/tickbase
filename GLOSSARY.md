@@ -27,7 +27,11 @@ An Instrument an app asked Tickbase to keep fresh from a given date.
 Loading a newly Tracked Instrument's history from its `since`. Until it finishes, the Instrument is *pending*.
 
 **Stale**:
-A Tracked Instrument that has received no new Daily Bars for about 10 trading days.
+A Tracked Instrument that has received no new Daily Bars for about 10 trading days. The Nightly Run checks it about weekly instead of nightly; its history is never deleted.
+
+**Nightly Run**:
+The nightly refresh, around 01:00 UTC from Tuesday to Saturday: one sync job per Tracked Instrument fills the gap up to the last finished session.
+_Avoid_: cron, batch
 
 **App**:
 A client application of Tickbase, identified by its key.

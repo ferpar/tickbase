@@ -150,6 +150,17 @@ def test_unknown_symbol_is_dropped_from_tracking(database, yahoo):
     assert yahoo.history_calls == []
 
 
+def test_unknown_symbol_can_be_kept_tracked_for_another_answer(database, yahoo):
+    # Yahoo sometimes answers a real Symbol with empty facts: a job asks
+    # again (retries) before untracking it.
+    tracking.record(["NOPE"], [], date(2026, 1, 1))
+    with pytest.raises(sync.SymbolUnknown):
+        sync.sync_instrument("NOPE", 5, untrack_unknown=False)
+    assert loaded_since(database, "NOPE") is None
+    with database.connect() as conn:
+        assert conn.execute(sa.select(tracked_instruments.c.symbol)).scalar() == "NOPE"
+
+
 def test_untracked_symbol_is_not_loaded(database, yahoo):
     assert sync.sync_instrument("AAPL", 5) == "untracked"
     assert yahoo.provider_calls == 0

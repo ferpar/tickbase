@@ -8,6 +8,9 @@ on the `tickbase` branch; `alembic/env.py` autogenerates against `metadata`.
 - `tracked_instruments`: what Apps asked Tickbase to keep fresh, and from when.
   A row may exist before its Instrument's facts do (its first load is queued).
 - `tracked_currencies`: currencies Apps asked for FX Rates of (loaded by #4).
+- `nightly_runs` and `nightly_run_symbols`: each Nightly Run and the outcome
+  of each sync job it queued, for `/v1/status` and for checking Stale
+  Instruments only weekly.
 """
 
 import sqlalchemy as sa
@@ -90,4 +93,42 @@ tracked_currencies = sa.Table(
         nullable=False,
         server_default=sa.func.now(),
     ),
+)
+
+nightly_runs = sa.Table(
+    "nightly_runs",
+    metadata,
+    sa.Column("id", sa.Integer, sa.Identity(), primary_key=True),
+    # Tickbase's UTC date when the run fanned out (`finished_bars.today()`).
+    sa.Column("run_date", sa.Date, nullable=False),
+    sa.Column(
+        "started_at",
+        sa.DateTime(timezone=True),
+        nullable=False,
+        server_default=sa.func.now(),
+    ),
+    # Tracked Instruments whose sync job was already waiting in the queue
+    # (queued by `track` or an earlier run), so this run queued nothing new.
+    sa.Column("already_queued", sa.Integer, nullable=False, server_default="0"),
+    # Stale Instruments not due for their weekly check.
+    sa.Column("stale_skipped", sa.Integer, nullable=False, server_default="0"),
+)
+
+nightly_run_symbols = sa.Table(
+    "nightly_run_symbols",
+    metadata,
+    sa.Column(
+        "run_id",
+        sa.Integer,
+        sa.ForeignKey("nightly_runs.id", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    # No foreign key: a Symbol can stop being tracked while its job runs.
+    sa.Column("symbol", SYMBOL, primary_key=True),
+    # `queued` until its job ends: `ready`, `not_found`, `untracked` (what
+    # `sync.sync_instrument` returned) or `failed` (out of retries).
+    sa.Column("outcome", sa.String(16), nullable=False, server_default="queued"),
+    sa.Column("error", sa.Text),
+    sa.Column("finished_at", sa.DateTime(timezone=True)),
+    sa.Index("ix_nightly_run_symbols_symbol", "symbol"),
 )
