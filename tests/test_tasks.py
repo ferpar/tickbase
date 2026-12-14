@@ -9,6 +9,14 @@ def test_worker_knows_the_maintenance_tasks():
     assert periodic == {"tickbase.tasks.retry_stalled_jobs", "tickbase.tasks.prune_finished_jobs"}
 
 
+def test_sync_instrument_retries_with_backoff():
+    from tickbase import tasks
+    from tickbase.queue import DEFAULT_RETRY
+
+    queue_app.perform_import_paths()
+    assert queue_app.tasks["tickbase.tasks.sync_instrument"].retry_strategy is DEFAULT_RETRY
+
+
 async def test_retry_stalled_jobs_requeues_jobs_of_dead_workers(queue_connector):
     from tickbase import tasks
 
