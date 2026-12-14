@@ -16,11 +16,20 @@ Follows the job-safety rules of ADR 0001:
   the whole run, by the inline path of `track` and by the job alike. Whoever
   waits for it recomputes the gaps afterwards and finds nothing left to fetch.
 
+- **Restatement is all or nothing.** Yahoo restates every earlier bar when a
+  Split or a dividend happens (raw closes by Splits, adjusted closes by both;
+  ADR 0002), so filling the forward gap alone would leave the stored series
+  in the old basis next to new bars in the new one. When a forward window
+  brings a dividend or a Split not stored yet, nothing of it is stored:
+  `restate` re-fetches the whole stored range up to the end of the gap and
+  replaces the stored bars and Splits in one transaction. A failure (fetch or
+  write) leaves the previous series as it was, and since the forward bars
+  weren't stored either, the next run sees the same gap and tries again.
+  Backward gaps never restate: older bars come in the provider's current
+  basis, which is the stored series' basis once restated.
+
 The Nightly Run (`tickbase.nightly`) queues the same `sync_instrument` job for
 every Tracked Instrument, so the forward gap is filled every night.
-
-Not here yet: restatement when new bars bring a Split or a dividend (ADR 0002,
-tickbase#4) belongs in `_fill` for the forward gap.
 """
 
 from __future__ import annotations
@@ -39,7 +48,7 @@ from sqlalchemy.exc import OperationalError
 
 from tickbase import db, finished_bars, instruments, yahoo
 from tickbase.schema import daily_bars, splits, tracked_instruments
-from tickbase.yahoo import DailyBar, History, Split
+from tickbase.yahoo import DailyBar, History, ProviderError, Split
 
 logger = logging.getLogger(__name__)
 
@@ -227,11 +236,84 @@ def symbol_lock(conn: Connection, symbol: str, timeout_seconds: float) -> Iterat
             conn.invalidate()
 
 
-def _fill(conn: Connection, symbol: str, gap: tuple[date, date], newest_first: bool) -> int:
+def _fill_backward(conn: Connection, symbol: str, gap: tuple[date, date]) -> int:
     stored = 0
-    for start, end in windows(gap[0], gap[1], newest_first):
+    for start, end in windows(gap[0], gap[1], newest_first=True):
         # No transaction is open during the provider call.
         history = yahoo.fetch_history(symbol, start, end)
+        stored += store_history(conn, symbol, history)
+        conn.commit()
+    return stored
+
+
+def needs_restatement(conn: Connection, symbol: str, history: History) -> bool:
+    """Whether newly fetched bars restate the stored ones: they bring a
+    dividend, or a Split not stored yet (or stored with another ratio)."""
+    if history.dividends:
+        return True
+    if not history.splits:
+        return False
+    stored = dict(
+        conn.execute(
+            sa.select(splits.c.date, splits.c.ratio).where(
+                splits.c.symbol == symbol, splits.c.date.in_([s.date for s in history.splits])
+            )
+        ).all()
+    )
+    return any(stored.get(s.date) != s.ratio for s in history.splits)
+
+
+def _insert_bars(conn: Connection, rows: list[dict]) -> None:
+    conn.execute(sa.insert(daily_bars), rows)
+
+
+def restate(conn: Connection, symbol: str, end: date) -> int:
+    """Re-fetch the Symbol's whole stored range up to `end` and replace the
+    stored bars and Splits with it, in one transaction (ADR 0001, 0002).
+
+    The fetch happens before the transaction opens. It must cover the stored
+    range (from its earliest to its latest bar), or the replacement would
+    lose history: if it doesn't, nothing is written and `ProviderError` is
+    raised, as for any failed fetch. Any failure leaves the stored series as
+    it was. Returns the number of bars stored.
+    """
+    earliest, latest = stored_bounds(conn, symbol)
+    conn.commit()
+    if earliest is None:
+        return 0
+    history = yahoo.fetch_history(symbol, earliest, end)
+    if not history.bars or history.bars[0].date > earliest or history.bars[-1].date < latest:
+        raise ProviderError(
+            f"restatement fetch for {symbol} doesn't cover the stored range {earliest}..{latest}"
+        )
+    try:
+        conn.execute(sa.delete(daily_bars).where(daily_bars.c.symbol == symbol, daily_bars.c.date >= earliest))
+        conn.execute(
+            sa.delete(splits).where(splits.c.symbol == symbol, splits.c.date >= earliest, splits.c.date <= end)
+        )
+        upsert_splits(conn, symbol, history.splits)
+        for chunk in _chunks(_bar_rows(symbol, history.bars)):
+            _insert_bars(conn, chunk)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    return len(history.bars)
+
+
+def _fill_forward(conn: Connection, symbol: str, gap: tuple[date, date]) -> int:
+    # Nothing stored yet (the provider had no bars so far): nothing to restate.
+    has_bars = stored_bounds(conn, symbol)[0] is not None
+    conn.commit()
+    stored = 0
+    for start, end in windows(gap[0], gap[1], newest_first=False):
+        # No transaction is open during the provider call.
+        history = yahoo.fetch_history(symbol, start, end)
+        if (has_bars or stored) and needs_restatement(conn, symbol, history):
+            conn.commit()
+            logger.info("%s: new Split or dividend; restating the stored series", symbol)
+            # Covers this window and the rest of the gap.
+            return stored + restate(conn, symbol, gap[1])
         stored += store_history(conn, symbol, history)
         conn.commit()
     return stored
@@ -241,7 +323,9 @@ def sync_instrument(symbol: str, lock_timeout_seconds: float, untrack_unknown: b
     """Bring a Tracked Instrument's stored history in line with its tracking.
 
     Loads its facts if they aren't stored, fills the backward gap down to its
-    `since`, then the forward gap up to the last finished session. Returns
+    `since`, then the forward gap up to the last finished session, restating
+    the whole stored series instead when the forward gap brings a new Split
+    or a dividend. Returns
     `untracked` if nothing tracks it. Raises `SymbolBusy` if another loader
     holds it past the timeout, and `yahoo.ProviderError` if a fetch fails;
     whatever was committed before stays, and a rerun resumes from it.
@@ -281,7 +365,7 @@ def sync_instrument(symbol: str, lock_timeout_seconds: float, untrack_unknown: b
         gaps = plan_gaps(tracked.since, tracked.loaded_since, earliest, latest, finished_bars.today())
 
         if gaps.backward is not None:
-            stored = _fill(conn, symbol, gaps.backward, newest_first=True)
+            stored = _fill_backward(conn, symbol, gaps.backward)
             logger.info("%s: %d bars stored back to %s", symbol, stored, gaps.backward[0])
         # Every bar the provider has from `since` up is now stored. Only ever
         # moves earlier: a track that lowered `since` meanwhile leaves a new
@@ -300,6 +384,6 @@ def sync_instrument(symbol: str, lock_timeout_seconds: float, untrack_unknown: b
         conn.commit()
 
         if gaps.forward is not None:
-            stored = _fill(conn, symbol, gaps.forward, newest_first=False)
+            stored = _fill_forward(conn, symbol, gaps.forward)
             logger.info("%s: %d bars stored up to %s", symbol, stored, gaps.forward[1])
         return "ready"
