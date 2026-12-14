@@ -1,0 +1,65 @@
+# Production shape, deployed on Coolify as a Docker Compose resource (see
+# README). Nothing is published: Apps reach `tickbase-api` over Coolify's
+# shared network, and Docker-published ports bypass the host firewall anyway.
+# For local access, add docker-compose.dev.yml (see CLAUDE.md).
+#
+# Service names carry a `tickbase-` prefix because on Coolify's predefined
+# network the service names of every attached resource share one DNS space,
+# so a plain `db` or `api` can collide with another stack (AsisTrader has a `db`).
+
+services:
+  tickbase-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: tickbase
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-tickbase}"
+      POSTGRES_DB: tickbase
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tickbase"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  tickbase-api:
+    build: .
+    environment: &app_env
+      DATABASE_URL: "postgresql://tickbase:${POSTGRES_PASSWORD:-tickbase}@tickbase-db:5432/tickbase"
+      # Comma-separated name:sha256hex pairs, one per App (see README).
+      APP_KEYS: "${APP_KEYS:-}"
+      # See Dockerfile. Set here too so a compose-only run behaves the same.
+      MALLOC_ARENA_MAX: "${MALLOC_ARENA_MAX:-2}"
+      WEB_CONCURRENCY: "${WEB_CONCURRENCY:-1}"
+    # Applies Tickbase's and procrastinate's migrations, then serves.
+    command: >
+      sh -c "alembic upgrade heads && uvicorn tickbase.main:app --host 0.0.0.0 --port 8000 --workers $${WEB_CONCURRENCY}"
+    depends_on:
+      tickbase-db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/v1/status"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  tickbase-worker:
+    build: .
+    environment: *app_env
+    # One worker, one job at a time (concurrency is set in tickbase/queue.py).
+    command: procrastinate --app=tickbase.queue.app --log-level=info worker
+    depends_on:
+      # The api applies the queue's schema; start once it is up.
+      tickbase-api:
+        condition: service_healthy
+    healthcheck:
+      # Checks the worker's database connection and the queue's tables.
+      test: ["CMD", "procrastinate", "--app=tickbase.queue.app", "healthchecks"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  postgres_data:

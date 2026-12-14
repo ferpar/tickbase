@@ -1,0 +1,30 @@
+# Tickbase
+
+Tickbase is the market-data service that AsisTrader and future apps share: it keeps market facts fresh and serves them to Apps over an API.
+
+**Instrument**:
+A tradable security or index that Tickbase keeps market data for.
+_Avoid_: ticker, asset
+
+**Symbol**:
+The identifier of an Instrument (e.g. `SAN.MC`, `^GSPC`), and its identity across Tickbase and every app. A rename is a rare manual operation.
+
+**Daily Bar**:
+One *finished* session's prices for an Instrument: open, high, low, raw close, adjusted close, volume.
+_Avoid_: candle, row
+
+**Quote**:
+The latest price of an Instrument, possibly mid-session. It is never stored.
+_Avoid_: live price, current price
+
+**FX Rate**:
+A currency's daily close against USD.
+
+**Tracked Instrument**:
+An Instrument an app asked Tickbase to keep fresh from a given date.
+
+**Stale**:
+A Tracked Instrument that has received no new Daily Bars for about 10 trading days.
+
+**App**:
+A client application of Tickbase, identified by its key.
