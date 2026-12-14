@@ -6,9 +6,9 @@ navigating) only reaches Yahoo once per Symbol per minute. Each uvicorn worker
 process has its own cache.
 
 Ported from AsisTrader's `ticker_service.get_batch_prices` / `_fetch_chunk`.
-The one change: Tickbase has no Instrument table yet, so currency always comes
-from `fast_info`. Those lookups run in parallel and are cached for a day,
-since an Instrument's currency practically never changes.
+The one change: currency always comes from `fast_info` (a Quote can be asked
+for any Symbol, stored facts or not). Those lookups run in parallel and are
+cached for a day, since an Instrument's currency practically never changes.
 """
 
 from __future__ import annotations
@@ -22,6 +22,8 @@ from typing import Literal
 
 import pandas as pd
 import yfinance as yf
+
+from tickbase.symbols import normalize_symbols
 
 logger = logging.getLogger(__name__)
 
@@ -88,16 +90,6 @@ def clear_caches() -> None:
     """Test helper: wipe the in-process caches."""
     _quote_cache.clear()
     _currency_cache.clear()
-
-
-def normalize_symbols(symbols: list[str]) -> list[str]:
-    """Upper-case, strip, drop blanks and duplicates, keep order."""
-    seen: dict[str, None] = {}
-    for s in symbols:
-        s = s.strip().upper()
-        if s:
-            seen.setdefault(s, None)
-    return list(seen)
 
 
 def _lookup_currency(symbol: str) -> str | None:

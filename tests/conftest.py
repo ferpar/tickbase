@@ -1,8 +1,21 @@
-"""Shared fixtures. No test touches the network or a real database."""
+"""Shared fixtures. No test touches the network.
+
+Most tests need no database either. Those that exercise storage (upserts,
+advisory locks, tracking, bars queries) run against a real Postgres through the
+`database` fixture, and are skipped when it isn't reachable: start it with
+`docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d tickbase-db`.
+They use their own database (`tickbase_test`, created and migrated on first
+use), never the dev data. Override with TEST_DATABASE_URL; set
+TEST_REQUIRE_POSTGRES=1 to fail instead of skipping when it's unreachable.
+"""
 
 import hashlib
 import math
 import os
+import threading
+import time
+from datetime import date, timedelta
+from pathlib import Path
 
 # Settings are read once and cached, so configure them before importing tickbase.
 TEST_KEYS = {"asistrader": "test-key-asistrader", "portfolio": "test-key-portfolio"}
@@ -10,25 +23,61 @@ os.environ["APP_KEYS"] = ",".join(
     f"{app}:{hashlib.sha256(key.encode()).hexdigest()}" for app, key in TEST_KEYS.items()
 )
 os.environ["DATABASE_URL"] = "postgresql://unused:unused@localhost:1/unused"
+TEST_DATABASE_URL = os.environ.get(
+    "TEST_DATABASE_URL", "postgresql://tickbase:tickbase@localhost:5433/tickbase_test"
+)
 
 import pandas as pd  # noqa: E402
 import pytest  # noqa: E402
+import sqlalchemy as sa  # noqa: E402
+from alembic import command  # noqa: E402
+from alembic.config import Config  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from procrastinate.testing import InMemoryConnector  # noqa: E402
+from yfinance.exceptions import YFPricesMissingError, YFTzMissingError  # noqa: E402
 
-from tickbase import quotes  # noqa: E402
+from tickbase import db, finished_bars, quotes, yahoo as yahoo_module  # noqa: E402
+from tickbase.config import to_sqlalchemy_url  # noqa: E402
 from tickbase.main import app  # noqa: E402
 from tickbase.queue import app as queue_app  # noqa: E402
 
+ROOT = Path(__file__).resolve().parent.parent
+
+# The tests' "today" (UTC): a Monday, so the last finished session is Friday.
+TODAY = date(2026, 12, 14)
+LAST_SESSION = date(2026, 12, 11)
+
+
+def weekdays(start: date, end: date) -> list[date]:
+    """Monday-to-Friday dates in start..end (inclusive): the fake's sessions."""
+    out, day = [], start
+    while day <= end:
+        if day.weekday() < 5:
+            out.append(day)
+        day += timedelta(days=1)
+    return out
+
+
+def fake_close(day: date) -> float:
+    return round(10 + (day.toordinal() % 1000) / 10, 2)
+
 
 class FakeYahoo:
-    """Stands in for the `yfinance` module inside tickbase.quotes.
+    """Stands in for the `yfinance` module inside tickbase.quotes and tickbase.yahoo.
 
-    `prices` maps Symbol → last close (NaN for a Symbol Yahoo lists but can't
-    price). Symbols absent from `prices` are missing from the download frame.
-    Like yfinance 1.6.0 with group_by="ticker", the frame has (symbol, field)
-    MultiIndex columns even for one Symbol; `flat_single` mimics older
-    versions, which returned flat OHLCV columns for a single Symbol.
+    Quotes: `prices` maps Symbol → last close (NaN for a Symbol Yahoo lists but
+    can't price). Symbols absent from `prices` are missing from the download
+    frame. Like yfinance 1.6.0 with group_by="ticker", the frame has
+    (symbol, field) MultiIndex columns even for one Symbol; `flat_single`
+    mimics older versions, which returned flat OHLCV columns for one Symbol.
+
+    History: every weekday from the Symbol's `listed` date has a bar, up to
+    and including `today` (whose bar is unfinished, as Yahoo's live bar is).
+    Close is `fake_close(day)`, Adj Close 90% of it. Like yfinance, a range
+    with no bars raises YFPricesMissingError and an unknown Symbol
+    YFTzMissingError (the code under test passes raise_errors=True).
+
+    Facts come from `infos`; search returns `search_quotes`.
     """
 
     def __init__(self, prices: dict[str, float], currencies: dict[str, str]):
@@ -38,6 +87,45 @@ class FakeYahoo:
         self.currency_calls: list[str] = []
         self.download_error: Exception | None = None
         self.flat_single = False
+
+        self.today = TODAY
+        self.listed: dict[str, date] = {
+            "SAN.MC": date(2000, 1, 3),
+            "AAPL": date(1990, 1, 2),
+            "^GSPC": date(1990, 1, 2),
+            "NEWCO": date(2026, 11, 2),  # listed recently
+        }
+        self.infos: dict[str, dict] = {
+            "SAN.MC": {"quoteType": "EQUITY", "shortName": "Banco Santander", "currency": "EUR",
+                       "market": "es_market", "priceHint": 3},
+            "AAPL": {"quoteType": "EQUITY", "shortName": "Apple Inc.", "currency": "USD",
+                     "market": "us_market", "priceHint": 2},
+            "^GSPC": {"quoteType": "INDEX", "shortName": "S&P 500", "currency": "USD",
+                      "market": "us_market", "priceHint": 2},
+            "NEWCO": {"quoteType": "EQUITY", "longName": "NewCo plc", "currency": "GBp",
+                      "market": "gb_market", "priceHint": 2},
+        }
+        self.search_quotes: list[dict] = [
+            {"symbol": "^GSPC", "quoteType": "INDEX", "exchange": "SNP", "shortname": "S&P 500"},
+            {"symbol": "SPY", "quoteType": "ETF", "exchange": "PCX", "shortname": "SPDR S&P 500"},
+            {"symbol": "ES=F", "quoteType": "FUTURE", "exchange": "CME", "shortname": "E-Mini S&P 500"},
+            {"symbol": "^SPX", "quoteType": "INDEX", "exchange": "WCB", "longname": "S&P 500 INDEX"},
+            {"symbol": "SAN.MC", "quoteType": "EQUITY", "exchange": "MCE", "shortname": "Banco Santander"},
+        ]
+        self.history_calls: list[tuple[str, date, date]] = []
+        self.info_calls: list[str] = []
+        self.search_calls: list[str] = []
+        self.history_error: Exception | None = None
+        self.search_error: Exception | None = None
+        # Fail every history call after this many have succeeded (a crash mid-load).
+        self.fail_history_after: int | None = None
+        self.history_delay = 0.0
+        self._lock = threading.Lock()
+
+    @property
+    def provider_calls(self) -> int:
+        return (len(self.history_calls) + len(self.info_calls) + len(self.search_calls)
+                + len(self.download_calls) + len(self.currency_calls))
 
     def download(self, tickers, **kwargs):
         symbols = list(tickers)
@@ -56,6 +144,43 @@ class FakeYahoo:
         row = [v for s in known for v in (1.0, self.prices[s])]
         return pd.DataFrame([row], index=index, columns=columns)
 
+    def history_frame(self, symbol: str, start: date, end_exclusive: date) -> pd.DataFrame:
+        first = max(start, self.listed[symbol])
+        days = weekdays(first, min(end_exclusive - timedelta(days=1), self.today))
+        closes = [fake_close(d) for d in days]
+        index = pd.DatetimeIndex([pd.Timestamp(d) for d in days]).tz_localize("Europe/Madrid")
+        return pd.DataFrame(
+            {
+                "Open": [c - 0.1 for c in closes],
+                "High": [c + 0.5 for c in closes],
+                "Low": [c - 0.5 for c in closes],
+                "Close": closes,
+                "Adj Close": [round(c * 0.9, 4) for c in closes],
+                "Volume": [1000 + i for i in range(len(days))],
+                "Dividends": [0.0] * len(days),
+                "Stock Splits": [0.0] * len(days),
+            },
+            index=index,
+        )
+
+    def _history(self, symbol: str, start, end, **kwargs):
+        start, end = date.fromisoformat(start), date.fromisoformat(end)
+        with self._lock:
+            succeeded = len(self.history_calls)
+            self.history_calls.append((symbol, start, end - timedelta(days=1)))
+        if self.history_delay:
+            time.sleep(self.history_delay)
+        if self.history_error is not None:
+            raise self.history_error
+        if self.fail_history_after is not None and succeeded >= self.fail_history_after:
+            raise ConnectionError("worker killed")
+        if symbol not in self.listed:
+            raise YFTzMissingError(symbol)
+        df = self.history_frame(symbol, start, end)
+        if df.empty:
+            raise YFPricesMissingError(symbol, f" (1d {start} -> {end})")
+        return df
+
     def Ticker(self, symbol):  # noqa: N802 - mirrors yfinance's API
         fake = self
 
@@ -65,7 +190,37 @@ class FakeYahoo:
                 fake.currency_calls.append(symbol)
                 return {"currency": fake.currencies.get(symbol)}
 
+            @property
+            def info(self):
+                fake.info_calls.append(symbol)
+                return dict(fake.infos.get(symbol, {"trailingPegRatio": None}))
+
+            def history(self, **kwargs):
+                return fake._history(symbol, **kwargs)
+
         return _Ticker()
+
+    def Search(self, query, **kwargs):  # noqa: N802 - mirrors yfinance's API
+        self.search_calls.append(query)
+        if self.search_error is not None:
+            raise self.search_error
+
+        class _Search:
+            quotes = [dict(q) for q in self.search_quotes]
+
+        return _Search()
+
+
+@pytest.fixture(autouse=True)
+def clock(monkeypatch):
+    """Pin Tickbase's clock to TODAY. Returns a setter to move it."""
+    current = [TODAY]
+    monkeypatch.setattr(finished_bars, "today", lambda: current[0])
+
+    def set_today(day: date) -> None:
+        current[0] = day
+
+    return set_today
 
 
 @pytest.fixture
@@ -75,6 +230,7 @@ def yahoo(monkeypatch):
         currencies={"SAN.MC": "EUR", "^GSPC": "USD", "AAPL": "USD"},
     )
     monkeypatch.setattr(quotes, "yf", fake)
+    monkeypatch.setattr(yahoo_module, "yf", fake)
     quotes.clear_caches()
     yield fake
     quotes.clear_caches()
@@ -96,3 +252,49 @@ def client(queue_connector):
 @pytest.fixture
 def auth_headers():
     return {"X-App-Key": TEST_KEYS["asistrader"]}
+
+
+# --- Postgres -------------------------------------------------------------
+
+TABLES = ("daily_bars", "instruments", "tracked_instruments", "tracked_currencies")
+
+
+@pytest.fixture(scope="session")
+def pg_engine():
+    url = sa.make_url(to_sqlalchemy_url(TEST_DATABASE_URL))
+    admin = sa.create_engine(
+        url.set(database="postgres"), isolation_level="AUTOCOMMIT", connect_args={"connect_timeout": 2}
+    )
+    try:
+        with admin.connect() as conn:
+            exists = conn.execute(
+                sa.text("SELECT 1 FROM pg_database WHERE datname = :name"), {"name": url.database}
+            ).first()
+            if not exists:
+                conn.execute(sa.text(f'CREATE DATABASE "{url.database}"'))
+    except sa.exc.OperationalError:
+        reason = f"Postgres not reachable at {url.host}:{url.port} (see tests/conftest.py)"
+        if os.environ.get("TEST_REQUIRE_POSTGRES"):
+            pytest.fail(reason)
+        pytest.skip(reason)
+    finally:
+        admin.dispose()
+
+    engine = sa.create_engine(url, pool_size=8, max_overflow=4)
+    config = Config(str(ROOT / "alembic.ini"), attributes={"configure_logger": False})
+    with engine.connect() as conn:
+        config.attributes["connection"] = conn
+        command.upgrade(config, "heads")
+        conn.commit()
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def database(pg_engine):
+    """A clean, migrated Postgres database that Tickbase's code uses."""
+    with pg_engine.begin() as conn:
+        conn.execute(sa.text(f"TRUNCATE {', '.join(TABLES)}"))
+    previous = db.use_engine(pg_engine)
+    yield pg_engine
+    db.use_engine(previous)
