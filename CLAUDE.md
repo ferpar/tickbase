@@ -10,11 +10,9 @@ Tickbase is the market-data service extracted from AsisTrader so several apps (l
 
 ```bash
 uv venv --python 3.12 && uv pip install -e ".[dev]"   # Install (venv in .venv/)
-.venv/bin/pytest                                        # Run all tests (no network; Postgres tests skip if the dev db is down)
+.venv/bin/pytest                                        # Run all tests (no network; needs Docker for the storage tests)
 .venv/bin/pytest tests/test_quotes.py -k "test_name"    # Single test
-
-# Dev Postgres alone (for the storage tests, which use their own tickbase_test database)
-docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d tickbase-db
+TEST_DATABASE_URL=postgresql://tickbase:tickbase@localhost:5433/tickbase_test .venv/bin/pytest  # Storage tests on the dev db instead of a container
 
 # Full stack (api + worker + Postgres), api on localhost:8010, db on localhost:5433
 APP_KEYS=... docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
@@ -51,7 +49,7 @@ Deployment: `docker-compose.yml` has `tickbase-db`, `tickbase-api` (applies migr
 
 - Background jobs follow the job-safety rules in `docs/adr/0001-procrastinate-for-background-jobs.md`: the database is the checkpoint; jobs recompute their own gaps and upsert by (Symbol, date); restatement is all or nothing.
 - Tests never hit Yahoo: stub yfinance with the `yahoo` fixture (a fake with history, facts and search) and the queue with procrastinate's `InMemoryConnector` (`queue_connector` fixture); pin the clock with `clock`. See `tests/conftest.py`.
-- Keep tests DB-free where the logic allows (gap planning, parsing, validation, auth). Anything about storage (upserts, advisory locks, tracking, `bars/query`) uses the `database` fixture: a real Postgres (`tickbase_test` on the dev server at :5433, created and migrated on first use, truncated per test), because upserts and advisory locks are Postgres behaviour a substitute wouldn't test. Those tests skip when Postgres is unreachable; set `TEST_REQUIRE_POSTGRES=1` to make that a failure.
+- Keep tests DB-free where the logic allows (gap planning, parsing, validation, auth). Anything about storage (upserts, advisory locks, tracking, `bars/query`) uses the `database` fixture: a real Postgres, because upserts and advisory locks are Postgres behaviour a substitute wouldn't test. By default it's a throwaway `postgres:16-alpine` container (testcontainers) started once per run, only when a storage test runs, migrated with `alembic upgrade heads` and truncated per test. Docker must be running: without it those tests fail, never skip. `TEST_DATABASE_URL` points them at an existing server instead.
 - Pin dependency versions in `pyproject.toml`.
 - Memory: the host has 2 GB. Keep `WEB_CONCURRENCY=1`, `MALLOC_ARENA_MAX=2` and worker concurrency 1 unless the host grows.
 

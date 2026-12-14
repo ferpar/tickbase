@@ -2,11 +2,14 @@
 
 Most tests need no database either. Those that exercise storage (upserts,
 advisory locks, tracking, bars queries) run against a real Postgres through the
-`database` fixture, and are skipped when it isn't reachable: start it with
-`docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d tickbase-db`.
-They use their own database (`tickbase_test`, created and migrated on first
-use), never the dev data. Override with TEST_DATABASE_URL; set
-TEST_REQUIRE_POSTGRES=1 to fail instead of skipping when it's unreachable.
+`database` fixture: a throwaway `postgres:16-alpine` container (testcontainers),
+started once per run, only when such a test runs, and migrated with
+`alembic upgrade heads`. Docker must be running; if it isn't, those tests fail
+rather than skip.
+
+Set TEST_DATABASE_URL to use an existing server instead (faster loops, or CI
+without Docker): its database is created if missing and migrated, e.g.
+TEST_DATABASE_URL=postgresql://tickbase:tickbase@localhost:5433/tickbase_test
 """
 
 import hashlib
@@ -23,9 +26,8 @@ os.environ["APP_KEYS"] = ",".join(
     f"{app}:{hashlib.sha256(key.encode()).hexdigest()}" for app, key in TEST_KEYS.items()
 )
 os.environ["DATABASE_URL"] = "postgresql://unused:unused@localhost:1/unused"
-TEST_DATABASE_URL = os.environ.get(
-    "TEST_DATABASE_URL", "postgresql://tickbase:tickbase@localhost:5433/tickbase_test"
-)
+TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
+POSTGRES_IMAGE = "postgres:16-alpine"  # the image docker-compose.yml deploys
 
 import pandas as pd  # noqa: E402
 import pytest  # noqa: E402
@@ -259,9 +261,8 @@ def auth_headers():
 TABLES = ("daily_bars", "instruments", "tracked_instruments", "tracked_currencies")
 
 
-@pytest.fixture(scope="session")
-def pg_engine():
-    url = sa.make_url(to_sqlalchemy_url(TEST_DATABASE_URL))
+def _ensure_database(url: sa.URL) -> None:
+    """Create `url`'s database on an existing server if it's missing."""
     admin = sa.create_engine(
         url.set(database="postgres"), isolation_level="AUTOCOMMIT", connect_args={"connect_timeout": 2}
     )
@@ -272,14 +273,39 @@ def pg_engine():
             ).first()
             if not exists:
                 conn.execute(sa.text(f'CREATE DATABASE "{url.database}"'))
-    except sa.exc.OperationalError:
-        reason = f"Postgres not reachable at {url.host}:{url.port} (see tests/conftest.py)"
-        if os.environ.get("TEST_REQUIRE_POSTGRES"):
-            pytest.fail(reason)
-        pytest.skip(reason)
+    except sa.exc.OperationalError as e:
+        pytest.fail(f"TEST_DATABASE_URL: Postgres not reachable at {url.host}:{url.port}: {e}")
     finally:
         admin.dispose()
 
+
+@pytest.fixture(scope="session")
+def pg_url():
+    """A libpq URL to an empty Postgres database for this test run."""
+    if TEST_DATABASE_URL:
+        _ensure_database(sa.make_url(to_sqlalchemy_url(TEST_DATABASE_URL)))
+        yield TEST_DATABASE_URL
+        return
+
+    from testcontainers.community.postgres import PostgresContainer
+
+    try:
+        container = PostgresContainer(POSTGRES_IMAGE, driver=None)
+        container.start()
+    except Exception as e:
+        pytest.fail(
+            f"Couldn't start a {POSTGRES_IMAGE} container for the storage tests "
+            f"(is Docker running?), or set TEST_DATABASE_URL: {e}"
+        )
+    try:
+        yield container.get_connection_url()
+    finally:
+        container.stop()
+
+
+@pytest.fixture(scope="session")
+def pg_engine(pg_url):
+    url = sa.make_url(to_sqlalchemy_url(pg_url))
     engine = sa.create_engine(url, pool_size=8, max_overflow=4)
     config = Config(str(ROOT / "alembic.ini"), attributes={"configure_logger": False})
     with engine.connect() as conn:
