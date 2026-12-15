@@ -274,6 +274,63 @@ def test_open_ended_range_runs_to_the_last_stored_rate(client, yahoo, auth_heade
     assert body["rates"]["USD"]["date"] == ["2026-12-10", "2026-12-11"]
 
 
+def test_include_prior_starts_each_series_with_its_latest_rate_before_since(client, yahoo, auth_headers):
+    tracking.record([], ["EUR", "GBP"], SINCE)
+    for currency in ("EUR", "GBP"):
+        sync.sync_currency(currency, 5)
+    params = {"currencies": "EUR,GBp,USD", "since": "2026-12-05", "until": "2026-12-08"}  # since: a Saturday
+
+    body = rates(client, auth_headers, **params, include_prior="true")
+
+    days = ["2026-12-04", "2026-12-07", "2026-12-08"]  # Friday's rate, then the range's
+    closes = [fake_close(date.fromisoformat(d)) for d in days]
+    assert body == {
+        "as_of": "2026-12-08",
+        "rates": {
+            "EUR": {"status": "ok", "date": days, "rate": closes},
+            "GBp": {"status": "ok", "date": days, "rate": [c / 100 for c in closes]},
+            "USD": {"status": "ok", "date": days, "rate": [1.0, 1.0, 1.0]},
+        },
+    }
+    # Without it, the range only (the default is unchanged).
+    assert rates(client, auth_headers, **params)["rates"]["EUR"]["date"] == days[1:]
+
+
+def test_include_prior_reaches_back_however_old_the_rate_is(client, yahoo, auth_headers):
+    tracking.record([], ["EUR"], SINCE)
+    sync.sync_currency("EUR", 5)
+
+    body = rates(client, auth_headers, currencies="EUR", since="2027-01-04", include_prior="true")
+
+    # Nothing stored in the range: only the latest rate before it.
+    assert body["rates"]["EUR"] == {
+        "status": "ok",
+        "date": [LAST_SESSION.isoformat()],
+        "rate": [fake_close(LAST_SESSION)],
+    }
+    assert body["as_of"] == LAST_SESSION.isoformat()
+
+
+def test_include_prior_adds_nothing_without_an_earlier_rate(client, yahoo, auth_headers):
+    tracking.record([], ["EUR", "JPY"], SINCE)
+    sync.sync_currency("EUR", 5)  # JPY stays pending: tracked, nothing stored
+
+    body = rates(
+        client, auth_headers, currencies="EUR,JPY,CHF", since=SINCE.isoformat(), until="2026-11-03",
+        include_prior="true",
+    )
+
+    assert body["rates"] == {
+        "EUR": {
+            "status": "ok",
+            "date": ["2026-11-02", "2026-11-03"],
+            "rate": [fake_close(SINCE), fake_close(date(2026, 11, 3))],
+        },
+        "JPY": {"status": "pending", "date": [], "rate": []},
+        "CHF": {"status": "untracked", "date": [], "rate": []},
+    }
+
+
 @pytest.mark.parametrize(
     "params",
     [
