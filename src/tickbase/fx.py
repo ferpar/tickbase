@@ -13,7 +13,8 @@
   `since`. `since` only ever moves earlier. Tracked currencies are loaded by
   the `sync_currency` job (`tickbase.sync`) and kept fresh by the Nightly Run,
   with the same gap logic as Instruments.
-- **Reads** (`query`) serve stored rates only and never fetch.
+- **Reads** (`query`) serve stored rates only and never fetch. With
+  `include_prior`, each series also carries its latest rate before the range.
 """
 
 from __future__ import annotations
@@ -171,15 +172,24 @@ class RatesResult:
     series: dict[str, RateSeries]
 
 
-def query(currencies: list[str], since: date, until: date | None) -> RatesResult:
+def query(
+    currencies: list[str], since: date, until: date | None, include_prior: bool = False
+) -> RatesResult:
     """Stored daily rates of each currency dated `since`..`until` (inclusive;
     open-ended without `until`). A sub-unit currency is served from its
     parent's rates; USD is 1 on every weekday of the range up to the last
-    finished day."""
+    finished day.
+
+    With `include_prior`, each series starts with the currency's latest rate
+    before `since` when one is stored (for USD, the last finished weekday
+    before `since`), so a reader can look up `since` itself, and the days
+    after it, even when `since` has no rate of its own (a weekend, a holiday).
+    """
     pairs = pairs_for(currencies)
     with db.engine().connect() as conn:
         loaded: dict[str, date | None] = {}
         rows = []
+        prior: dict[str, sa.Row] = {}
         if pairs:
             loaded = dict(
                 conn.execute(
@@ -197,6 +207,8 @@ def query(currencies: list[str], since: date, until: date | None) -> RatesResult
                 .where(*conditions)
                 .order_by(fx_rates.c.currency, fx_rates.c.date)
             ).all()
+            if include_prior:
+                prior = {row.currency: row for row in _latest_before(conn, list(loaded), since)}
 
     by_pair: dict[str, list] = {c: [] for c in loaded}
     for row in rows:
@@ -211,12 +223,16 @@ def query(currencies: list[str], since: date, until: date | None) -> RatesResult
             if until is not None:
                 end = min(end, until)
             days = _weekdays(since, end)
+            if include_prior and since > date.min + timedelta(days=7):
+                days = [finished_bars.last_weekday_before(min(since, finished_bars.today())), *days]
             series[currency] = RateSeries(status="ok", dates=days, rates=[1.0 / divisor] * len(days))
             continue
         if pair not in loaded:
             series[currency] = RateSeries(status="untracked")
             continue
         found = by_pair[pair]
+        if pair in prior:
+            found = [prior[pair], *found]
         series[currency] = RateSeries(
             status="ok" if loaded[pair] is not None else "pending",
             dates=[r.date for r in found],
@@ -225,6 +241,18 @@ def query(currencies: list[str], since: date, until: date | None) -> RatesResult
         if found and (as_of is None or found[-1].date > as_of):
             as_of = found[-1].date
     return RatesResult(as_of=as_of, series=series)
+
+
+def _latest_before(conn: Connection, currencies: list[str], day: date) -> list[sa.Row]:
+    """Each currency's latest stored rate dated before `day`, however old."""
+    return list(
+        conn.execute(
+            sa.select(fx_rates.c.currency, fx_rates.c.date, fx_rates.c.rate)
+            .distinct(fx_rates.c.currency)
+            .where(fx_rates.c.currency.in_(currencies), fx_rates.c.date < day)
+            .order_by(fx_rates.c.currency, fx_rates.c.date.desc())
+        ).all()
+    )
 
 
 def _weekdays(start: date, end: date) -> list[date]:

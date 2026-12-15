@@ -17,7 +17,8 @@ MAX_CURRENCIES_PER_REQUEST = 100
 
 
 class RateSeriesOut(BaseModel):
-    """`rate` (USD per unit of the currency) aligned with `date`."""
+    """`rate` (USD per unit of the currency) aligned with `date`, oldest
+    first. With `include_prior`, the first entry may be dated before `since`."""
 
     status: fx.Status
     date: list[date]
@@ -37,6 +38,9 @@ async def get_rates(
     currencies: Annotated[str, Query(description="Comma-separated currency codes, case kept (GBp is pence)")],
     since: date,
     until: date | None = None,
+    include_prior: Annotated[
+        bool, Query(description="Start each series with its latest rate before `since`, if one is stored")
+    ] = False,
 ):
     """Stored FX Rates only; never calls the provider. A sub-unit currency
     (GBp) is derived from its parent (GBP / 100); USD is 1."""
@@ -52,7 +56,7 @@ async def get_rates(
         )
     if until is not None and until < since:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "until is before since")
-    result = await run_in_threadpool(fx.query, codes, since, until)
+    result = await run_in_threadpool(fx.query, codes, since, until, include_prior)
     # Built by hand rather than validated through RatesResponse, like
     # bars/query: a long range is many values. The model documents the shape.
     return JSONResponse(

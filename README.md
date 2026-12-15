@@ -124,6 +124,15 @@ Stored FX Rates for many currencies over a range in one call: USD per unit of ea
 - A rate is the day's close of Yahoo's `<CCY>USD=X` pair (finished sessions only; weekdays, as Yahoo's FX days). To convert between two currencies, triangulate: `amount × rate(from) / rate(to)`.
 - Currency codes are case-sensitive (`GBp` is pence). Sub-unit currencies (`GBp`, `GBX`, `ZAc`, `ILA`) are derived from their parent (`GBP / 100`) and never fetched as pairs. `USD` is the anchor: `1.0` on every weekday of the range up to the last finished day.
 - `since` and `until` are inclusive; without `until` the range is open-ended. A day without a rate (a holiday) is simply missing; use the latest earlier one.
+- `include_prior=true` starts each series with its latest stored rate before `since` (however old), when there is one, so the first days of the range can be looked up even if `since` has no rate of its own (a weekend, a holiday, or a range after the last stored rate). That entry is dated before `since`; for `USD` it is the last finished weekday before `since`. Off by default.
+
+  ```http
+  GET /v1/fx/rates?currencies=EUR&since=2026-12-05&until=2026-12-08&include_prior=true
+  ```
+
+  ```json
+  {"as_of": "2026-12-08", "rates": {"EUR": {"status": "ok", "date": ["2026-12-04", "2026-12-07", "2026-12-08"], "rate": [1.0549, 1.0542, 1.0561]}}}
+  ```
 - `status`: `ok`; `untracked` (nothing tracks it: track it, or an Instrument quoted in it, then read again); `pending` (tracked, its first load hasn't finished; rates may be partial). A sub-unit has its parent's status.
 - `as_of` is the last date included across all currencies but USD (`null` when there are none).
 - At most 100 currencies per request.
