@@ -1,18 +1,23 @@
 """Background tasks run by the worker: `sync_instrument`, the per-Symbol
 history load that `track` and the Nightly Run queue; `sync_currency`, the
 same for a tracked currency's FX Rates; `nightly_sync`, the Nightly Run's
-fan-out; and queue maintenance.
+fan-out; and queue maintenance. Also `track_and_load`, what `track` does
+(record, load the first few inline, queue the rest), shared by the api and
+the seed command.
 """
 
 import asyncio
 import logging
 from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import date
+from typing import Literal
 
 from procrastinate import JobContext
 from procrastinate.exceptions import AlreadyEnqueued
 from procrastinate.jobs import Job
 
-from tickbase import finished_bars, fx, nightly, sync
+from tickbase import finished_bars, fx, nightly, sync, tracking
 from tickbase.queue import DEFAULT_RETRY, app
 
 logger = logging.getLogger(__name__)
@@ -178,3 +183,57 @@ async def nightly_sync(timestamp: int | None = None) -> int:
         plan.run_id, len(queued), len(queued_currencies), already_queued, plan.stale_skipped,
     )
     return len(queued) + len(queued_currencies)
+
+
+# --- track ------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TrackResult:
+    # Each Symbol's outcome, in request order: `ready` (its history from
+    # `since` is stored), `queued` (a job loads it) or `not_found`.
+    symbols: dict[str, Literal["ready", "queued", "not_found"]]
+    # The tracked currencies (parents, never USD) whose FX Rates a job loads.
+    loading_currencies: list[str]
+    # Jobs this call queued (Symbols, then currencies), leaving out those
+    # already waiting in the queue.
+    new_jobs: list[str]
+
+
+async def track_and_load(
+    symbols: Sequence[str], currencies: Sequence[str], since: date, inline_limit: int | None = None
+) -> TrackResult:
+    """`track`: keep these Symbols (already normalized) and currencies fresh
+    from `since`, load the first `inline_limit` Symbols that need a load
+    inline (default `tracking.TRACK_INLINE_LIMIT`) and queue the rest, then
+    queue the FX Rates loads that are needed. Blocking work runs in threads.
+
+    Shared by `POST /v1/instruments/track` and the seed command (which loads
+    nothing inline). Tracking what is already loaded queues nothing.
+    """
+    limit = tracking.TRACK_INLINE_LIMIT if inline_limit is None else inline_limit
+    needs_load = await asyncio.to_thread(tracking.record, list(symbols), list(currencies), since)
+    inline = needs_load[:limit]
+    queued = needs_load[limit:]
+
+    statuses: dict[str, Literal["ready", "queued", "not_found"]] = {s: "ready" for s in symbols}
+    new_jobs: list[str] = []
+    # Queue first, so the worker starts on them while the inline loads run.
+    for symbol in queued:
+        if await queue_sync(symbol):
+            new_jobs.append(symbol)
+        statuses[symbol] = "queued"
+    for symbol in inline:
+        outcome = await asyncio.to_thread(tracking.load_inline, symbol)
+        if outcome == "queued" and await queue_sync(symbol):
+            new_jobs.append(symbol)
+        statuses[symbol] = outcome
+
+    # FX Rates are loaded by jobs: the currencies asked for, and those of the
+    # Symbols whose facts are stored by now (a queued Symbol's job queues
+    # its own currency once its facts are known).
+    loading = await asyncio.to_thread(fx.needs_load, list(currencies), list(symbols))
+    for currency in loading:
+        if await queue_currency_sync(currency):
+            new_jobs.append(currency)
+    return TrackResult(symbols=statuses, loading_currencies=loading, new_jobs=new_jobs)
