@@ -8,19 +8,19 @@ from yfinance.exceptions import YFPricesMissingError
 
 from tests.conftest import LAST_SESSION, TODAY, fake_close
 from tickbase import yahoo as provider
-from tickbase.yahoo import DailyBar, InstrumentFacts, ProviderError
+from tickbase.yahoo import DailyBar, InstrumentFacts, ProviderError, Split
 
 
 def test_bars_are_finished_sessions_only(yahoo):
     # The fake has a live bar for TODAY; the range asked for runs past it.
-    bars = provider.fetch_daily_bars("SAN.MC", date(2026, 12, 7), TODAY)
+    bars = provider.fetch_history("SAN.MC", date(2026, 12, 7), TODAY).bars
     assert [b.date for b in bars] == [date(2026, 12, d) for d in (7, 8, 9, 10, 11)]
     # end is capped at the last finished day before asking Yahoo.
     assert yahoo.history_calls == [("SAN.MC", date(2026, 12, 7), date(2026, 12, 13))]
 
 
 def test_bar_fields_keep_raw_and_adjusted_closes_apart(yahoo):
-    (bar,) = provider.fetch_daily_bars("AAPL", LAST_SESSION, LAST_SESSION)
+    (bar,) = provider.fetch_history("AAPL", LAST_SESSION, LAST_SESSION).bars
     close = fake_close(LAST_SESSION)
     assert bar == DailyBar(
         date=LAST_SESSION,
@@ -35,32 +35,32 @@ def test_bar_fields_keep_raw_and_adjusted_closes_apart(yahoo):
 
 
 def test_range_after_last_finished_day_asks_nothing(yahoo):
-    assert provider.fetch_daily_bars("AAPL", TODAY, TODAY) == []
+    assert provider.fetch_history("AAPL", TODAY, TODAY) == provider.EMPTY_HISTORY
     assert yahoo.history_calls == []
 
 
 def test_range_without_bars_is_empty_not_an_error(yahoo):
     # Before the listing: yfinance raises YFPricesMissingError.
-    assert provider.fetch_daily_bars("NEWCO", date(2020, 1, 1), date(2020, 12, 31)) == []
+    assert provider.fetch_history("NEWCO", date(2020, 1, 1), date(2020, 12, 31)) == provider.EMPTY_HISTORY
 
 
 def test_failed_fetch_raises(yahoo):
     yahoo.history_error = ConnectionError("yahoo down")
     with pytest.raises(ProviderError):
-        provider.fetch_daily_bars("AAPL", date(2026, 1, 1), date(2026, 2, 1))
+        provider.fetch_history("AAPL", date(2026, 1, 1), date(2026, 2, 1))
 
 
 def test_http_error_answer_is_a_failure_not_an_empty_range(yahoo):
     yahoo.history_error = YFPricesMissingError("AAPL", " (1d)(Yahoo status_code = 500)")
     with pytest.raises(ProviderError):
-        provider.fetch_daily_bars("AAPL", date(2026, 1, 1), date(2026, 2, 1))
+        provider.fetch_history("AAPL", date(2026, 1, 1), date(2026, 2, 1))
 
 
 def test_unknown_symbol_history_is_a_failure(yahoo):
     # Facts are checked before any history load; a Symbol that loses its
     # timezone afterwards is more likely a transient failure than "no bars".
     with pytest.raises(ProviderError):
-        provider.fetch_daily_bars("NOPE", date(2026, 1, 1), date(2026, 2, 1))
+        provider.fetch_history("NOPE", date(2026, 1, 1), date(2026, 2, 1))
 
 
 def test_rows_without_prices_are_dropped():
@@ -77,9 +77,29 @@ def test_rows_without_prices_are_dropped():
         },
         index=index,
     )
-    (bar,) = provider.bars_from_frame(df, date(2026, 12, 11))
+    history = provider.history_from_frame(df, date(2026, 12, 11))
+    (bar,) = history.bars
     assert bar.date == date(2026, 12, 11)
     assert bar.adj_close is None and bar.volume is None
+    # The action on the row without prices is kept.
+    assert history.dividends == [date(2026, 12, 10)]
+
+
+def test_splits_and_dividends_come_with_the_bars(yahoo):
+    yahoo.splits["AAPL"] = [(date(2026, 12, 9), 4.0), (TODAY, 2.0)]
+    yahoo.dividends["AAPL"] = [(date(2026, 12, 8), 0.25)]
+    history = provider.fetch_history("AAPL", date(2026, 12, 7), TODAY)
+    # Today's session is unfinished: its Split comes with tomorrow's fetch.
+    assert history.splits == [Split(date=date(2026, 12, 9), ratio=4.0)]
+    assert history.dividends == [date(2026, 12, 8)]
+    assert len(history.bars) == 5
+
+
+def test_a_frame_without_action_columns_has_no_actions():
+    index = pd.DatetimeIndex(["2026-12-11"])
+    df = pd.DataFrame({"Open": [1.0], "High": [2.0], "Low": [0.5], "Close": [1.5]}, index=index)
+    history = provider.history_from_frame(df, date(2026, 12, 11))
+    assert (len(history.bars), history.splits, history.dividends) == (1, [], [])
 
 
 def test_facts_of_a_stock_and_an_index(yahoo):

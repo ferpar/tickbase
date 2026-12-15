@@ -164,15 +164,58 @@ def test_unknown_symbol_is_not_found_and_not_tracked(client, yahoo, auth_headers
         assert conn.execute(sa.select(sa.func.count()).select_from(tracked_instruments)).scalar() == 0
 
 
-def test_currencies_are_recorded_as_tracked(client, yahoo, auth_headers, database):
-    body = track(client, auth_headers, [], currencies=["EUR", "GBp"], since="2026-06-01")
-    assert body == {"symbols": {}, "currencies": {"EUR": {"status": "tracked"}, "GBp": {"status": "tracked"}}}
+def tracked_currency_rows(database):
+    with database.connect() as conn:
+        return dict(conn.execute(sa.select(tracked_currencies.c.currency, tracked_currencies.c.since)).all())
+
+
+def queued_currencies(queue_connector):
+    return sorted(
+        job["args"]["currency"]
+        for job in queue_connector.jobs.values()
+        if job["task_name"] == "tickbase.tasks.sync_currency" and job["status"] == "todo"
+    )
+
+
+def test_currencies_are_tracked_and_queued(client, yahoo, auth_headers, database, queue_connector):
+    body = track(client, auth_headers, [], currencies=["EUR", "GBp", "USD"], since="2026-06-01")
+    assert body == {
+        "symbols": {},
+        "currencies": {"EUR": {"status": "queued"}, "GBp": {"status": "queued"}, "USD": {"status": "ready"}},
+    }
     track(client, auth_headers, [], currencies=["EUR"], since="2026-01-01")
     track(client, auth_headers, [], currencies=["EUR"], since="2026-09-01")
-    with database.connect() as conn:
-        rows = dict(conn.execute(sa.select(tracked_currencies.c.currency, tracked_currencies.c.since)).all())
-    assert rows == {"EUR": date(2026, 1, 1), "GBp": date(2026, 6, 1)}
+    # GBp is tracked as GBP; USD, the anchor, isn't tracked.
+    assert tracked_currency_rows(database) == {"EUR": date(2026, 1, 1), "GBP": date(2026, 6, 1)}
+    assert queued_currencies(queue_connector) == ["EUR", "GBP"]  # each once
+    assert jobs_have_currency_locks(queue_connector)
     assert yahoo.provider_calls == 0
+
+
+def jobs_have_currency_locks(queue_connector):
+    return all(
+        job["queueing_lock"] == tasks.currency_queueing_lock_for(job["args"]["currency"])
+        for job in queue_connector.jobs.values()
+        if job["task_name"] == "tickbase.tasks.sync_currency"
+    )
+
+
+def test_a_symbols_currency_is_tracked_from_its_since(client, yahoo, auth_headers, database, queue_connector):
+    track(client, auth_headers, ["SAN.MC", "AAPL", "NEWCO"], since="2026-06-01")
+    # EUR from SAN.MC, GBP for NEWCO's GBp; AAPL is in USD.
+    assert tracked_currency_rows(database) == {"EUR": date(2026, 6, 1), "GBP": date(2026, 6, 1)}
+    assert queued_currencies(queue_connector) == ["EUR", "GBP"]
+
+    # An earlier `since` for the Symbol moves its currency's too.
+    track(client, auth_headers, ["SAN.MC"], since="2026-03-02")
+    assert tracked_currency_rows(database)["EUR"] == date(2026, 3, 2)
+
+
+def test_unknown_currency_codes_are_rejected(client, auth_headers):
+    response = client.post(
+        "/v1/instruments/track", json={"symbols": [], "currencies": ["EURO"], "since": SINCE}, headers=auth_headers
+    )
+    assert response.status_code == 422
 
 
 def test_facts_from_storage_or_live(client, yahoo, auth_headers):

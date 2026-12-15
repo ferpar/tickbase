@@ -1,16 +1,18 @@
 """Background tasks run by the worker: `sync_instrument`, the per-Symbol
-history load that `track` and the Nightly Run queue; `nightly_sync`, the
-Nightly Run's fan-out; and queue maintenance.
+history load that `track` and the Nightly Run queue; `sync_currency`, the
+same for a tracked currency's FX Rates; `nightly_sync`, the Nightly Run's
+fan-out; and queue maintenance.
 """
 
 import asyncio
 import logging
+from collections.abc import Sequence
 
 from procrastinate import JobContext
 from procrastinate.exceptions import AlreadyEnqueued
 from procrastinate.jobs import Job
 
-from tickbase import finished_bars, nightly, sync
+from tickbase import finished_bars, fx, nightly, sync
 from tickbase.queue import DEFAULT_RETRY, app
 
 logger = logging.getLogger(__name__)
@@ -54,11 +56,34 @@ def is_last_attempt(job: Job) -> bool:
     return DEFAULT_RETRY.max_attempts is not None and job.attempts >= DEFAULT_RETRY.max_attempts
 
 
+async def _run_sync(
+    context: JobContext, load, key: str, run_id: int | None, kind: str
+) -> str:
+    """Run a blocking loader (`sync.sync_instrument` or `sync.sync_currency`)
+    off the event loop, recording a Nightly Run job's outcome, `failed` once
+    its retries are spent. The provider not knowing it is acted on only on
+    the last attempt."""
+    last_attempt = is_last_attempt(context.job)
+    try:
+        outcome = await asyncio.to_thread(
+            load, key, lock_timeout_seconds=SYNC_LOCK_TIMEOUT_SECONDS, untrack_unknown=last_attempt
+        )
+    except Exception as exc:
+        if run_id is not None and last_attempt:
+            await asyncio.to_thread(
+                nightly.record_outcome, run_id, key, nightly.FAILED, f"{type(exc).__name__}: {exc}", kind
+            )
+        raise
+    if run_id is not None:
+        await asyncio.to_thread(nightly.record_outcome, run_id, key, outcome, None, kind)
+    return outcome
+
+
 @app.task(retry=DEFAULT_RETRY, pass_context=True)
-def sync_instrument(context: JobContext, symbol: str, run_id: int | None = None) -> str:
+async def sync_instrument(context: JobContext, symbol: str, run_id: int | None = None) -> str:
     """Load a Tracked Instrument's missing history (first load, backward
-    extension, forward gap). Queued by `track` and by the Nightly Run
-    (`run_id`) with a per-Symbol queueing lock (`queueing_lock_for`), so a
+    extension, forward gap, restatement). Queued by `track` and by the Nightly
+    Run (`run_id`) with a per-Symbol queueing lock (`queueing_lock_for`), so a
     Symbol is queued at most once at a time.
 
     Safe to repeat or to kill midway: it recomputes its gaps from what is
@@ -67,24 +92,30 @@ def sync_instrument(context: JobContext, symbol: str, run_id: int | None = None)
     A Symbol the provider says it doesn't know is untracked only on the last
     attempt; before that the job fails and retries, so one empty answer from
     Yahoo never untracks a real Symbol. A Nightly Run job records its outcome,
-    including `failed` once its retries are spent.
+    including `failed` once its retries are spent. Once loaded, its currency
+    (tracked from the same `since`) is queued for a load if it needs one.
     """
-    last_attempt = is_last_attempt(context.job)
-    try:
-        outcome = sync.sync_instrument(
-            symbol, lock_timeout_seconds=SYNC_LOCK_TIMEOUT_SECONDS, untrack_unknown=last_attempt
-        )
-    except Exception as exc:
-        if run_id is not None and last_attempt:
-            nightly.record_outcome(run_id, symbol, nightly.FAILED, error=f"{type(exc).__name__}: {exc}")
-        raise
-    if run_id is not None:
-        nightly.record_outcome(run_id, symbol, outcome)
+    outcome = await _run_sync(context, sync.sync_instrument, symbol, run_id, nightly.INSTRUMENT)
+    if outcome == "ready":
+        await queue_currency_loads(symbols=[symbol])
     return outcome
+
+
+@app.task(retry=DEFAULT_RETRY, pass_context=True)
+async def sync_currency(context: JobContext, currency: str, run_id: int | None = None) -> str:
+    """Load a tracked currency's missing FX Rates, like `sync_instrument`
+    (same gaps, retries and outcomes). Queued by `track`, by a
+    `sync_instrument` job for its Instrument's currency, and by the Nightly
+    Run, with a per-currency queueing lock."""
+    return await _run_sync(context, sync.sync_currency, currency, run_id, nightly.CURRENCY)
 
 
 def queueing_lock_for(symbol: str) -> str:
     return f"sync_instrument:{symbol}"
+
+
+def currency_queueing_lock_for(currency: str) -> str:
+    return f"sync_currency:{currency}"
 
 
 async def queue_sync(symbol: str, run_id: int | None = None) -> bool:
@@ -98,25 +129,52 @@ async def queue_sync(symbol: str, run_id: int | None = None) -> bool:
     return True
 
 
+async def queue_currency_sync(currency: str, run_id: int | None = None) -> bool:
+    """Queue `sync_currency` for a tracked currency, unless one is already
+    waiting. Returns whether it was queued."""
+    args = {"currency": currency} if run_id is None else {"currency": currency, "run_id": run_id}
+    try:
+        await sync_currency.configure(queueing_lock=currency_queueing_lock_for(currency)).defer_async(**args)
+    except AlreadyEnqueued:
+        return False
+    return True
+
+
+async def queue_currency_loads(currencies: Sequence[str] = (), symbols: Sequence[str] = ()) -> list[str]:
+    """Queue a load for each tracked currency answering for `currencies` and
+    for the stored currencies of `symbols` whose FX Rates aren't loaded from
+    their `since` yet. Returns those currencies."""
+    pending = await asyncio.to_thread(fx.needs_load, list(currencies), list(symbols))
+    for currency in pending:
+        await queue_currency_sync(currency)
+    return pending
+
+
 @app.periodic(cron=nightly.NIGHTLY_CRON)
 @app.task(queueing_lock="nightly_sync")
 async def nightly_sync(timestamp: int | None = None) -> int:
     """The Nightly Run: queue one `sync_instrument` job per due Tracked
-    Instrument (see `tickbase.nightly`). Returns the number queued.
+    Instrument and one `sync_currency` job per tracked currency (see
+    `tickbase.nightly`). Returns the number queued.
 
     Periodic at 01:00 UTC, Tuesday to Saturday; also deferrable by hand
     (README, Operations). Running it again queues no duplicates: the
-    per-Symbol queueing lock turns away Symbols still waiting in the queue.
+    per-Symbol (and per-currency) queueing lock turns away those still
+    waiting in the queue.
     """
     plan = await asyncio.to_thread(nightly.start_run, finished_bars.today())
     queued: list[str] = []
     for symbol in plan.due:
         if await queue_sync(symbol, run_id=plan.run_id):
             queued.append(symbol)
-    already_queued = len(plan.due) - len(queued)
-    await asyncio.to_thread(nightly.record_queued, plan.run_id, queued, already_queued)
+    queued_currencies: list[str] = []
+    for currency in plan.currencies:
+        if await queue_currency_sync(currency, run_id=plan.run_id):
+            queued_currencies.append(currency)
+    already_queued = len(plan.due) + len(plan.currencies) - len(queued) - len(queued_currencies)
+    await asyncio.to_thread(nightly.record_queued, plan.run_id, queued, already_queued, queued_currencies)
     logger.info(
-        "Nightly run %d: queued %d, already queued %d, Stale not due %d",
-        plan.run_id, len(queued), already_queued, plan.stale_skipped,
+        "Nightly run %d: queued %d Instruments and %d currencies, already queued %d, Stale not due %d",
+        plan.run_id, len(queued), len(queued_currencies), already_queued, plan.stale_skipped,
     )
-    return len(queued)
+    return len(queued) + len(queued_currencies)

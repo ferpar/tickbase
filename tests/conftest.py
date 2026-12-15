@@ -76,7 +76,11 @@ class FakeYahoo:
     History: every weekday from the Symbol's `listed` date has a bar, up to
     and including `today` (whose bar is unfinished, as Yahoo's live bar is),
     or up to its `last_traded` date. `history_errors` fails one Symbol.
-    Close is `fake_close(day)`, Adj Close 90% of it. Like yfinance, a range
+    Close is `fake_close(day)`, Adj Close 90% of it. `splits` and `dividends`
+    (Symbol → [(date, value)]) appear in the action columns on their date,
+    and, like Yahoo, restate every earlier bar once their date has come
+    (`today`): Close (and open, high, low) divided by the Split's ratio, Adj
+    Close also by 2% per dividend. Like yfinance, a range
     with no bars raises YFPricesMissingError and an unknown Symbol
     YFTzMissingError (the code under test passes raise_errors=True).
 
@@ -97,7 +101,13 @@ class FakeYahoo:
             "AAPL": date(1990, 1, 2),
             "^GSPC": date(1990, 1, 2),
             "NEWCO": date(2026, 11, 2),  # listed recently
+            # FX pairs (`<CCY>USD=X`).
+            "EURUSD=X": date(2003, 12, 1),
+            "GBPUSD=X": date(2003, 12, 1),
+            "JPYUSD=X": date(2003, 12, 1),
         }
+        self.splits: dict[str, list[tuple[date, float]]] = {}
+        self.dividends: dict[str, list[tuple[date, float]]] = {}
         # The last session a Symbol traded (no bars after it: halted, delisted).
         self.last_traded: dict[str, date] = {}
         self.infos: dict[str, dict] = {
@@ -109,6 +119,9 @@ class FakeYahoo:
                       "market": "us_market", "priceHint": 2},
             "NEWCO": {"quoteType": "EQUITY", "longName": "NewCo plc", "currency": "GBp",
                       "market": "gb_market", "priceHint": 2},
+            "EURUSD=X": {"quoteType": "CURRENCY", "shortName": "EUR/USD", "currency": "USD"},
+            "GBPUSD=X": {"quoteType": "CURRENCY", "shortName": "GBP/USD", "currency": "USD"},
+            "JPYUSD=X": {"quoteType": "CURRENCY", "shortName": "JPY/USD", "currency": "USD"},
         }
         self.search_quotes: list[dict] = [
             {"symbol": "^GSPC", "quoteType": "INDEX", "exchange": "SNP", "shortname": "S&P 500"},
@@ -155,7 +168,23 @@ class FakeYahoo:
         first = max(start, self.listed[symbol])
         last = min(end_exclusive - timedelta(days=1), self.today, self.last_traded.get(symbol, date.max))
         days = weekdays(first, last)
-        closes = [fake_close(d) for d in days]
+        # Actions whose date has come restate every earlier bar.
+        splits = [(d, r) for d, r in self.splits.get(symbol, []) if d <= self.today]
+        dividends = [(d, a) for d, a in self.dividends.get(symbol, []) if d <= self.today]
+        closes, adj_closes = [], []
+        for day in days:
+            close = fake_close(day)
+            for split_day, ratio in splits:
+                if day < split_day:
+                    close /= ratio
+            adj = close * 0.9
+            for dividend_day, _ in dividends:
+                if day < dividend_day:
+                    adj *= 0.98
+            closes.append(round(close, 6))
+            adj_closes.append(round(adj, 4))
+        split_on = dict(splits)
+        dividend_on = dict(dividends)
         index = pd.DatetimeIndex([pd.Timestamp(d) for d in days]).tz_localize("Europe/Madrid")
         return pd.DataFrame(
             {
@@ -163,10 +192,10 @@ class FakeYahoo:
                 "High": [c + 0.5 for c in closes],
                 "Low": [c - 0.5 for c in closes],
                 "Close": closes,
-                "Adj Close": [round(c * 0.9, 4) for c in closes],
+                "Adj Close": adj_closes,
                 "Volume": [1000 + i for i in range(len(days))],
-                "Dividends": [0.0] * len(days),
-                "Stock Splits": [0.0] * len(days),
+                "Dividends": [dividend_on.get(d, 0.0) for d in days],
+                "Stock Splits": [split_on.get(d, 0.0) for d in days],
             },
             index=index,
         )
@@ -267,8 +296,8 @@ def auth_headers():
 # --- Postgres -------------------------------------------------------------
 
 TABLES = (
-    "daily_bars", "instruments", "tracked_instruments", "tracked_currencies",
-    "nightly_runs", "nightly_run_symbols",
+    "daily_bars", "splits", "instruments", "tracked_instruments", "tracked_currencies",
+    "fx_rates", "nightly_runs", "nightly_run_symbols",
 )
 
 

@@ -51,6 +51,8 @@ class NightlyOut(BaseModel):
     failed: dict[str, FailedSymbolOut]
     # Stale Instruments: no new Daily Bars for about 10 trading days.
     stale: list[str]
+    # Tracked currencies whose latest nightly sync ended failed.
+    failed_currencies: dict[str, FailedSymbolOut]
 
 
 class StatusResponse(BaseModel):
@@ -79,6 +81,9 @@ def _nightly() -> NightlyOut:
         last_run=LastRunOut(**vars(run)) if run is not None else None,
         failed={f.symbol: FailedSymbolOut(error=f.error, failed_at=f.failed_at) for f in report.failed},
         stale=report.stale,
+        failed_currencies={
+            f.symbol: FailedSymbolOut(error=f.error, failed_at=f.failed_at) for f in report.failed_currencies
+        },
     )
 
 

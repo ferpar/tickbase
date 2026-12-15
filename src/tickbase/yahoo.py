@@ -60,6 +60,29 @@ class DailyBar:
 
 
 @dataclass(frozen=True)
+class Split:
+    """A Split: `ratio` new shares per old share (2 for 2-for-1, 0.1 for a
+    1-for-10 reverse split), effective from `date`."""
+
+    date: date
+    ratio: float
+
+
+@dataclass(frozen=True)
+class History:
+    """What one history fetch brings: the Daily Bars and the corporate
+    actions dated in the range (finished sessions only)."""
+
+    bars: list[DailyBar]
+    splits: list[Split]
+    # Dates with a dividend. Only their presence matters (restatement).
+    dividends: list[date]
+
+
+EMPTY_HISTORY = History(bars=[], splits=[], dividends=[])
+
+
+@dataclass(frozen=True)
 class SearchResult:
     symbol: str
     name: str | None
@@ -115,24 +138,46 @@ def _int(value: object) -> int | None:
     return int(value)
 
 
-def bars_from_frame(df: pd.DataFrame, end: date) -> list[DailyBar]:
-    """Daily Bars from a yfinance history frame, finished sessions only.
+def _day(idx) -> date:
+    # Yahoo dates daily bars at midnight exchange time; the local date is the
+    # session's date.
+    return idx.date() if hasattr(idx, "date") else idx
 
-    Rows dated after `end` are dropped (Yahoo may include the live bar), as
-    are rows without any price (action-only rows on non-trading days).
+
+def _actions(df: pd.DataFrame, column: str) -> list[tuple[date, float]]:
+    """The non-zero values of an action column ("Stock Splits", "Dividends"),
+    which holds the action on its date and 0 elsewhere. A frame without the
+    column has none."""
+    if column not in df.columns:
+        return []
+    out = []
+    for idx, value in df[column].items():
+        if value is None or pd.isna(value) or float(value) <= 0:
+            continue
+        out.append((_day(idx), float(value)))
+    return out
+
+
+def history_from_frame(df: pd.DataFrame, end: date) -> History:
+    """Daily Bars, Splits and dividends from a yfinance history frame,
+    finished sessions only.
+
+    Rows dated after `end` are dropped (Yahoo may include the live bar).
+    Actions are read before dropping the rows without any price: Yahoo puts
+    an action dated on a non-trading day on a row of its own.
     """
     if df is None or df.empty:
-        return []
+        return EMPTY_HISTORY
     df = finished_bars.drop_unfinished(df, end)
+    splits = [Split(date=d, ratio=r) for d, r in _actions(df, "Stock Splits")]
+    dividends = [d for d, _ in _actions(df, "Dividends")]
     prices = [c for c in ("Open", "High", "Low", "Close") if c in df.columns]
     df = df.dropna(how="all", subset=prices or None)
     bars = []
     for idx, row in df.iterrows():
         bars.append(
             DailyBar(
-                # Yahoo dates daily bars at midnight exchange time; the local
-                # date is the session's date.
-                date=idx.date() if hasattr(idx, "date") else idx,
+                date=_day(idx),
                 open=_float(row.get("Open")),
                 high=_float(row.get("High")),
                 low=_float(row.get("Low")),
@@ -141,25 +186,27 @@ def bars_from_frame(df: pd.DataFrame, end: date) -> list[DailyBar]:
                 volume=_int(row.get("Volume")),
             )
         )
-    return bars
+    return History(bars=bars, splits=splits, dividends=dividends)
 
 
-def fetch_daily_bars(symbol: str, start: date, end: date) -> list[DailyBar]:
-    """Daily Bars dated `start`..`end` (inclusive), finished sessions only.
+def fetch_history(symbol: str, start: date, end: date) -> History:
+    """Daily Bars, Splits and dividends dated `start`..`end` (inclusive),
+    finished sessions only.
 
     `end` is capped at the last finished day; a range entirely after it
-    returns [] without asking Yahoo. An empty list means Yahoo answered and
-    has no bars in the range (before a listing, holidays). A failed call
-    raises ProviderError.
+    returns an empty History without asking Yahoo. Empty means Yahoo
+    answered and has nothing in the range (before a listing, holidays). A
+    failed call raises ProviderError.
 
     `auto_adjust=False`: Close is the raw close (split-adjusted, not
     dividend-adjusted) and Adj Close the split- and dividend-adjusted one
-    (ADR 0002). Dividends and Stock Splits come along (`actions=True`) for
-    restatement (tickbase#3/#4), which reads them from the same fetch.
+    (ADR 0002). Splits and dividends come along in the same fetch
+    (`actions=True`): Splits are stored, and either can trigger a
+    restatement (`tickbase.sync`).
     """
     end = min(end, finished_bars.last_finished_day())
     if start > end:
-        return []
+        return EMPTY_HISTORY
     try:
         df = yf.Ticker(symbol).history(
             start=start.isoformat(),
@@ -179,10 +226,10 @@ def fetch_daily_bars(symbol: str, start: date, end: date) -> list[DailyBar]:
         # are failures, not an empty range.
         if "status_code" in (exc.debug_info or ""):
             raise ProviderError(f"history fetch failed for {symbol}: {exc}") from exc
-        return []
+        return EMPTY_HISTORY
     except Exception as exc:
         raise ProviderError(f"history fetch failed for {symbol}: {exc}") from exc
-    return bars_from_frame(df, end)
+    return history_from_frame(df, end)
 
 
 def search(query: str, types: set[str] | None = None, limit: int = 10) -> list[SearchResult]:

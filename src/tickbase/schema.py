@@ -5,12 +5,16 @@ on the `tickbase` branch; `alembic/env.py` autogenerates against `metadata`.
   (tracked or not: facts lookups store what they find).
 - `daily_bars`: one row per finished session, keyed by (Symbol, date), so
   every write is an idempotent upsert (ADR 0001).
+- `splits`: Split events, stored from every bar fetch, keyed by (Symbol, date).
 - `tracked_instruments`: what Apps asked Tickbase to keep fresh, and from when.
   A row may exist before its Instrument's facts do (its first load is queued).
-- `tracked_currencies`: currencies Apps asked for FX Rates of (loaded by #4).
+- `tracked_currencies`: currencies whose FX Rates Tickbase keeps fresh, asked
+  for by an App or tracked automatically as a Tracked Instrument's currency.
+- `fx_rates`: each tracked currency's daily close against USD, keyed by
+  (currency, date).
 - `nightly_runs` and `nightly_run_symbols`: each Nightly Run and the outcome
-  of each sync job it queued, for `/v1/status` and for checking Stale
-  Instruments only weekly.
+  of each sync job it queued (per Instrument and per currency), for
+  `/v1/status` and for checking Stale Instruments only weekly.
 """
 
 import sqlalchemy as sa
@@ -62,6 +66,21 @@ daily_bars = sa.Table(
     sa.Column("volume", sa.BigInteger),
 )
 
+splits = sa.Table(
+    "splits",
+    metadata,
+    sa.Column(
+        "symbol",
+        SYMBOL,
+        sa.ForeignKey("instruments.symbol", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    # The date the Split takes effect (Yahoo's "Stock Splits" row).
+    sa.Column("date", sa.Date, primary_key=True),
+    # New shares per old share: 2 for 2-for-1, 0.1 for a 1-for-10 reverse split.
+    sa.Column("ratio", sa.Double, nullable=False),
+)
+
 tracked_instruments = sa.Table(
     "tracked_instruments",
     metadata,
@@ -85,14 +104,30 @@ tracked_instruments = sa.Table(
 tracked_currencies = sa.Table(
     "tracked_currencies",
     metadata,
+    # A currency with its own `<CCY>USD=X` pair: never USD (the anchor) nor a
+    # sub-unit such as GBp, which is tracked as its parent (`tickbase.fx`).
     sa.Column("currency", sa.String(8), primary_key=True),
+    # The earliest date any App (or Tracked Instrument) asked for. Only ever
+    # moves earlier.
     sa.Column("since", sa.Date, nullable=False),
+    # Like `tracked_instruments.loaded_since`: the `since` the last completed
+    # backward load reached. Null until the first load completes.
+    sa.Column("loaded_since", sa.Date),
     sa.Column(
         "tracked_at",
         sa.DateTime(timezone=True),
         nullable=False,
         server_default=sa.func.now(),
     ),
+)
+
+fx_rates = sa.Table(
+    "fx_rates",
+    metadata,
+    sa.Column("currency", sa.String(8), primary_key=True),
+    sa.Column("date", sa.Date, primary_key=True),
+    # USD per unit of `currency`: the day's close of `<currency>USD=X`.
+    sa.Column("rate", sa.Double, nullable=False),
 )
 
 nightly_runs = sa.Table(
@@ -123,10 +158,14 @@ nightly_run_symbols = sa.Table(
         sa.ForeignKey("nightly_runs.id", ondelete="CASCADE"),
         primary_key=True,
     ),
-    # No foreign key: a Symbol can stop being tracked while its job runs.
+    # `instrument` (a sync_instrument job) or `currency` (a sync_currency job).
+    sa.Column("kind", sa.String(16), primary_key=True, server_default="instrument"),
+    # The Symbol, or the currency code for a currency job. No foreign key:
+    # either can stop being tracked while its job runs.
     sa.Column("symbol", SYMBOL, primary_key=True),
     # `queued` until its job ends: `ready`, `not_found`, `untracked` (what
-    # `sync.sync_instrument` returned) or `failed` (out of retries).
+    # `sync.sync_instrument` or `sync.sync_currency` returned) or `failed`
+    # (out of retries).
     sa.Column("outcome", sa.String(16), nullable=False, server_default="queued"),
     sa.Column("error", sa.Text),
     sa.Column("finished_at", sa.DateTime(timezone=True)),

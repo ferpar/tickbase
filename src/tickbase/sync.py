@@ -1,5 +1,6 @@
-"""Loading a Tracked Instrument's Daily Bars: first loads, extending history
-backwards, and filling the forward gap.
+"""Loading a Tracked Instrument's Daily Bars (first loads, extending history
+backwards, filling the forward gap, restating), and a tracked currency's FX
+Rates the same way (`sync_currency`).
 
 Follows the job-safety rules of ADR 0001:
 
@@ -16,11 +17,25 @@ Follows the job-safety rules of ADR 0001:
   the whole run, by the inline path of `track` and by the job alike. Whoever
   waits for it recomputes the gaps afterwards and finds nothing left to fetch.
 
-The Nightly Run (`tickbase.nightly`) queues the same `sync_instrument` job for
-every Tracked Instrument, so the forward gap is filled every night.
+- **Restatement is all or nothing.** Yahoo restates every earlier bar when a
+  Split or a dividend happens (raw closes by Splits, adjusted closes by both;
+  ADR 0002), so filling the forward gap alone would leave the stored series
+  in the old basis next to new bars in the new one. When a forward window
+  brings a dividend or a Split not stored yet, nothing of it is stored:
+  `restate` re-fetches the whole stored range up to the end of the gap and
+  replaces the stored bars and Splits in one transaction. A failure (fetch or
+  write) leaves the previous series as it was, and since the forward bars
+  weren't stored either, the next run sees the same gap and tries again.
+  Backward gaps never restate: older bars come in the provider's current
+  basis, which is the stored series' basis once restated.
 
-Not here yet: restatement when new bars bring a Split or a dividend (ADR 0002,
-tickbase#4) belongs in `_fill` for the forward gap.
+Currencies follow the same rules with their own lock (`currency_lock`): the
+rates are the daily closes of the `<CCY>USD=X` pair (`tickbase.fx`), and
+there is nothing to restate.
+
+The Nightly Run (`tickbase.nightly`) queues the same `sync_instrument` job for
+every Tracked Instrument, and `sync_currency` for every tracked currency, so
+the forward gaps are filled every night.
 """
 
 from __future__ import annotations
@@ -37,9 +52,9 @@ from sqlalchemy import Connection
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import OperationalError
 
-from tickbase import db, finished_bars, instruments, yahoo
-from tickbase.schema import daily_bars, tracked_instruments
-from tickbase.yahoo import DailyBar
+from tickbase import db, finished_bars, fx, instruments, yahoo
+from tickbase.schema import daily_bars, splits, tracked_currencies, tracked_instruments
+from tickbase.yahoo import DailyBar, History, ProviderError, Split
 
 logger = logging.getLogger(__name__)
 
@@ -48,20 +63,27 @@ logger = logging.getLogger(__name__)
 # one window's work.
 WINDOW_DAYS = 5 * 365
 
-# First key of the two-key advisory lock, so Tickbase's per-Symbol locks
-# can't collide with other advisory locks in the database.
+# Rows per INSERT statement, well under Postgres' 65535 bind parameters.
+INSERT_CHUNK_ROWS = 1000
+
+# First key of the two-key advisory locks, so Tickbase's per-Symbol and
+# per-currency locks can't collide with each other or with other advisory
+# locks in the database.
 SYMBOL_LOCK_NAMESPACE = 7301
+CURRENCY_LOCK_NAMESPACE = 7302
 
 Outcome = Literal["ready", "not_found", "untracked"]
 
 
 class SymbolBusy(Exception):
-    """Another loader held the Symbol's lock for longer than we would wait."""
+    """Another loader held the Symbol's (or currency's) lock for longer than
+    we would wait."""
 
 
 class SymbolUnknown(Exception):
-    """The provider said it doesn't know the Symbol, but the caller asked not
-    to untrack it on that one answer (see `sync_instrument`)."""
+    """The provider said it doesn't know the Symbol (or a currency's pair),
+    but the caller asked not to untrack it on that one answer (see
+    `sync_instrument`)."""
 
 
 @dataclass(frozen=True)
@@ -128,11 +150,8 @@ def windows(start: date, end: date, newest_first: bool, size_days: int | None = 
     return out
 
 
-def upsert_bars(conn: Connection, symbol: str, bars: list[DailyBar]) -> int:
-    """Insert or overwrite bars by (Symbol, date). Not committed."""
-    if not bars:
-        return 0
-    rows = [
+def _bar_rows(symbol: str, bars: list[DailyBar]) -> list[dict]:
+    return [
         {
             "symbol": symbol,
             "date": b.date,
@@ -145,14 +164,44 @@ def upsert_bars(conn: Connection, symbol: str, bars: list[DailyBar]) -> int:
         }
         for b in bars
     ]
-    stmt = pg_insert(daily_bars).values(rows)
+
+
+def _chunks(rows: list[dict]) -> Iterator[list[dict]]:
+    for i in range(0, len(rows), INSERT_CHUNK_ROWS):
+        yield rows[i : i + INSERT_CHUNK_ROWS]
+
+
+def upsert_bars(conn: Connection, symbol: str, bars: list[DailyBar]) -> int:
+    """Insert or overwrite bars by (Symbol, date). Not committed."""
+    rows = _bar_rows(symbol, bars)
+    for chunk in _chunks(rows):
+        stmt = pg_insert(daily_bars).values(chunk)
+        conn.execute(
+            stmt.on_conflict_do_update(
+                index_elements=[daily_bars.c.symbol, daily_bars.c.date],
+                set_={c: stmt.excluded[c] for c in ("open", "high", "low", "close", "adj_close", "volume")},
+            )
+        )
+    return len(rows)
+
+
+def upsert_splits(conn: Connection, symbol: str, found: list[Split]) -> int:
+    """Insert or overwrite Splits by (Symbol, date). Not committed."""
+    if not found:
+        return 0
+    stmt = pg_insert(splits).values([{"symbol": symbol, "date": s.date, "ratio": s.ratio} for s in found])
     conn.execute(
         stmt.on_conflict_do_update(
-            index_elements=[daily_bars.c.symbol, daily_bars.c.date],
-            set_={c: stmt.excluded[c] for c in ("open", "high", "low", "close", "adj_close", "volume")},
+            index_elements=[splits.c.symbol, splits.c.date], set_={"ratio": stmt.excluded.ratio}
         )
     )
-    return len(rows)
+    return len(found)
+
+
+def store_history(conn: Connection, symbol: str, history: History) -> int:
+    """Upsert a fetch's bars and Splits. Not committed."""
+    upsert_splits(conn, symbol, history.splits)
+    return upsert_bars(conn, symbol, history.bars)
 
 
 def stored_bounds(conn: Connection, symbol: str) -> tuple[date | None, date | None]:
@@ -165,44 +214,128 @@ def stored_bounds(conn: Connection, symbol: str) -> tuple[date | None, date | No
 
 
 @contextmanager
-def symbol_lock(conn: Connection, symbol: str, timeout_seconds: float) -> Iterator[None]:
-    """Hold the Symbol's advisory lock on `conn`, waiting up to the timeout.
+def advisory_lock(conn: Connection, namespace: int, key: str, timeout_seconds: float) -> Iterator[None]:
+    """Hold the advisory lock (`namespace`, `key`) on `conn`, waiting up to
+    the timeout; raises `SymbolBusy` past it.
 
     A session-level lock, so it survives the commits made while loading. If
     it can't be released cleanly the connection is discarded, which releases
     it (a lock must never go back to the pool).
     """
-    lock_args = {"ns": SYMBOL_LOCK_NAMESPACE, "symbol": symbol}
+    lock_args = {"ns": namespace, "key": key}
     try:
         conn.execute(
             sa.text("SELECT set_config('lock_timeout', :ms, true)"),
             {"ms": str(max(1, int(timeout_seconds * 1000)))},
         )
-        conn.execute(sa.text("SELECT pg_advisory_lock(:ns, hashtext(:symbol))"), lock_args)
+        conn.execute(sa.text("SELECT pg_advisory_lock(:ns, hashtext(:key))"), lock_args)
         conn.commit()
     except OperationalError as exc:
         conn.rollback()
         if getattr(exc.orig, "sqlstate", None) == "55P03":  # lock_not_available
-            raise SymbolBusy(symbol) from exc
+            raise SymbolBusy(key) from exc
         raise
     try:
         yield
     finally:
         try:
             conn.rollback()
-            conn.execute(sa.text("SELECT pg_advisory_unlock(:ns, hashtext(:symbol))"), lock_args)
+            conn.execute(sa.text("SELECT pg_advisory_unlock(:ns, hashtext(:key))"), lock_args)
             conn.commit()
         except Exception:
-            logger.exception("Could not release the lock for %s; discarding the connection", symbol)
+            logger.exception("Could not release the lock for %s; discarding the connection", key)
             conn.invalidate()
 
 
-def _fill(conn: Connection, symbol: str, gap: tuple[date, date], newest_first: bool) -> int:
+def symbol_lock(conn: Connection, symbol: str, timeout_seconds: float):
+    """The Symbol's advisory lock (see `advisory_lock`)."""
+    return advisory_lock(conn, SYMBOL_LOCK_NAMESPACE, symbol, timeout_seconds)
+
+
+def currency_lock(conn: Connection, currency: str, timeout_seconds: float):
+    """The tracked currency's advisory lock (see `advisory_lock`)."""
+    return advisory_lock(conn, CURRENCY_LOCK_NAMESPACE, currency, timeout_seconds)
+
+
+def _fill_backward(conn: Connection, symbol: str, gap: tuple[date, date]) -> int:
     stored = 0
-    for start, end in windows(gap[0], gap[1], newest_first):
+    for start, end in windows(gap[0], gap[1], newest_first=True):
         # No transaction is open during the provider call.
-        bars = yahoo.fetch_daily_bars(symbol, start, end)
-        stored += upsert_bars(conn, symbol, bars)
+        history = yahoo.fetch_history(symbol, start, end)
+        stored += store_history(conn, symbol, history)
+        conn.commit()
+    return stored
+
+
+def needs_restatement(conn: Connection, symbol: str, history: History) -> bool:
+    """Whether newly fetched bars restate the stored ones: they bring a
+    dividend, or a Split not stored yet (or stored with another ratio)."""
+    if history.dividends:
+        return True
+    if not history.splits:
+        return False
+    stored = dict(
+        conn.execute(
+            sa.select(splits.c.date, splits.c.ratio).where(
+                splits.c.symbol == symbol, splits.c.date.in_([s.date for s in history.splits])
+            )
+        ).all()
+    )
+    return any(stored.get(s.date) != s.ratio for s in history.splits)
+
+
+def _insert_bars(conn: Connection, rows: list[dict]) -> None:
+    conn.execute(sa.insert(daily_bars), rows)
+
+
+def restate(conn: Connection, symbol: str, end: date) -> int:
+    """Re-fetch the Symbol's whole stored range up to `end` and replace the
+    stored bars and Splits with it, in one transaction (ADR 0001, 0002).
+
+    The fetch happens before the transaction opens. It must cover the stored
+    range (from its earliest to its latest bar), or the replacement would
+    lose history: if it doesn't, nothing is written and `ProviderError` is
+    raised, as for any failed fetch. Any failure leaves the stored series as
+    it was. Returns the number of bars stored.
+    """
+    earliest, latest = stored_bounds(conn, symbol)
+    conn.commit()
+    if earliest is None:
+        return 0
+    history = yahoo.fetch_history(symbol, earliest, end)
+    if not history.bars or history.bars[0].date > earliest or history.bars[-1].date < latest:
+        raise ProviderError(
+            f"restatement fetch for {symbol} doesn't cover the stored range {earliest}..{latest}"
+        )
+    try:
+        conn.execute(sa.delete(daily_bars).where(daily_bars.c.symbol == symbol, daily_bars.c.date >= earliest))
+        conn.execute(
+            sa.delete(splits).where(splits.c.symbol == symbol, splits.c.date >= earliest, splits.c.date <= end)
+        )
+        upsert_splits(conn, symbol, history.splits)
+        for chunk in _chunks(_bar_rows(symbol, history.bars)):
+            _insert_bars(conn, chunk)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    return len(history.bars)
+
+
+def _fill_forward(conn: Connection, symbol: str, gap: tuple[date, date]) -> int:
+    # Nothing stored yet (the provider had no bars so far): nothing to restate.
+    has_bars = stored_bounds(conn, symbol)[0] is not None
+    conn.commit()
+    stored = 0
+    for start, end in windows(gap[0], gap[1], newest_first=False):
+        # No transaction is open during the provider call.
+        history = yahoo.fetch_history(symbol, start, end)
+        if (has_bars or stored) and needs_restatement(conn, symbol, history):
+            conn.commit()
+            logger.info("%s: new Split or dividend; restating the stored series", symbol)
+            # Covers this window and the rest of the gap.
+            return stored + restate(conn, symbol, gap[1])
+        stored += store_history(conn, symbol, history)
         conn.commit()
     return stored
 
@@ -210,8 +343,12 @@ def _fill(conn: Connection, symbol: str, gap: tuple[date, date], newest_first: b
 def sync_instrument(symbol: str, lock_timeout_seconds: float, untrack_unknown: bool = True) -> Outcome:
     """Bring a Tracked Instrument's stored history in line with its tracking.
 
-    Loads its facts if they aren't stored, fills the backward gap down to its
-    `since`, then the forward gap up to the last finished session. Returns
+    Loads its facts if they aren't stored and tracks its currency from its
+    `since` (`fx.track`; the caller queues that currency's load), fills the
+    backward gap down to its
+    `since`, then the forward gap up to the last finished session, restating
+    the whole stored series instead when the forward gap brings a new Split
+    or a dividend. Returns
     `untracked` if nothing tracks it. Raises `SymbolBusy` if another loader
     holds it past the timeout, and `yahoo.ProviderError` if a fetch fails;
     whatever was committed before stays, and a rerun resumes from it.
@@ -246,12 +383,16 @@ def sync_instrument(symbol: str, lock_timeout_seconds: float, untrack_unknown: b
             instruments.store_facts(conn, facts)
             conn.commit()
 
+        # Its currency's FX Rates are kept from the same `since`.
+        fx.track(conn, fx.instrument_currencies(conn, [symbol]), tracked.since)
+        conn.commit()
+
         earliest, latest = stored_bounds(conn, symbol)
         conn.commit()
         gaps = plan_gaps(tracked.since, tracked.loaded_since, earliest, latest, finished_bars.today())
 
         if gaps.backward is not None:
-            stored = _fill(conn, symbol, gaps.backward, newest_first=True)
+            stored = _fill_backward(conn, symbol, gaps.backward)
             logger.info("%s: %d bars stored back to %s", symbol, stored, gaps.backward[0])
         # Every bar the provider has from `since` up is now stored. Only ever
         # moves earlier: a track that lowered `since` meanwhile leaves a new
@@ -270,6 +411,61 @@ def sync_instrument(symbol: str, lock_timeout_seconds: float, untrack_unknown: b
         conn.commit()
 
         if gaps.forward is not None:
-            stored = _fill(conn, symbol, gaps.forward, newest_first=False)
+            stored = _fill_forward(conn, symbol, gaps.forward)
             logger.info("%s: %d bars stored up to %s", symbol, stored, gaps.forward[1])
+        return "ready"
+
+
+def sync_currency(currency: str, lock_timeout_seconds: float, untrack_unknown: bool = True) -> Outcome:
+    """Bring a tracked currency's stored FX Rates in line with its tracking:
+    the same gaps as an Instrument (`plan_gaps`, finished sessions only, in
+    windows committed one by one), from its `<CCY>USD=X` pair's daily closes.
+
+    Returns `untracked` if nothing tracks it. Before its first load, a pair
+    the provider doesn't know is handled like an unknown Symbol: with
+    `untrack_unknown` it stops being tracked (`not_found`), without it
+    `SymbolUnknown` is raised. Raises `SymbolBusy` and `yahoo.ProviderError`
+    like `sync_instrument`; whatever was committed stays.
+    """
+    pair = fx.pair_symbol(currency)
+    with db.engine().connect() as conn, currency_lock(conn, currency, lock_timeout_seconds):
+        tracked = conn.execute(
+            sa.select(tracked_currencies.c.since, tracked_currencies.c.loaded_since).where(
+                tracked_currencies.c.currency == currency
+            )
+        ).first()
+        earliest, latest = fx.stored_bounds(conn, currency)
+        conn.commit()
+        if tracked is None:
+            return "untracked"
+
+        if tracked.loaded_since is None and earliest is None and yahoo.fetch_facts(pair) is None:
+            if not untrack_unknown:
+                raise SymbolUnknown(pair)
+            logger.info("Provider doesn't know %s; no longer tracking %s", pair, currency)
+            conn.execute(sa.delete(tracked_currencies).where(tracked_currencies.c.currency == currency))
+            conn.commit()
+            return "not_found"
+
+        gaps = plan_gaps(tracked.since, tracked.loaded_since, earliest, latest, finished_bars.today())
+        if gaps.backward is not None:
+            for start, end in windows(gaps.backward[0], gaps.backward[1], newest_first=True):
+                fx.upsert_rates(conn, currency, yahoo.fetch_history(pair, start, end).bars)
+                conn.commit()
+        conn.execute(
+            sa.update(tracked_currencies)
+            .where(
+                tracked_currencies.c.currency == currency,
+                sa.or_(
+                    tracked_currencies.c.loaded_since.is_(None),
+                    tracked_currencies.c.loaded_since > tracked.since,
+                ),
+            )
+            .values(loaded_since=tracked.since)
+        )
+        conn.commit()
+        if gaps.forward is not None:
+            for start, end in windows(gaps.forward[0], gaps.forward[1], newest_first=False):
+                fx.upsert_rates(conn, currency, yahoo.fetch_history(pair, start, end).bars)
+                conn.commit()
         return "ready"

@@ -42,7 +42,7 @@ Tell Tickbase to keep Instruments (and currencies) fresh from a date. Tracking n
 ```http
 POST /v1/instruments/track
 
-{"symbols": ["SAN.MC", "^GSPC", "NOPE"], "currencies": ["EUR"], "since": "2020-01-01"}
+{"symbols": ["SAN.MC", "^GSPC", "NOPE"], "currencies": ["GBp", "USD"], "since": "2020-01-01"}
 ```
 
 ```json
@@ -52,14 +52,14 @@ POST /v1/instruments/track
     "^GSPC": {"status": "queued"},
     "NOPE": {"status": "not_found"}
   },
-  "currencies": {"EUR": {"status": "tracked"}}
+  "currencies": {"GBp": {"status": "queued"}, "USD": {"status": "ready"}}
 }
 ```
 
 - `ready`: its history from `since` is stored and readable now. `queued`: a background job loads it; read it later (`bars/query` reports it `pending` until then). `not_found`: Yahoo doesn't know the Symbol, and it is not tracked. A queued Symbol is untracked only if Yahoo still doesn't know it on the job's last retry (one empty answer from Yahoo is not enough).
 - The first 3 Symbols that need a load are loaded before the call returns; the rest are queued, so tracking many Symbols returns quickly. A Symbol whose inline load fails (Yahoo error, or another loader holding it for over 30 s) is queued instead.
 - Only finished sessions are stored (dated before today in UTC). From then on the [Nightly Run](#nightly-run) keeps it fresh.
-- Currencies are recorded as tracked (case is kept: `GBp` is pence); their FX Rates are loaded by a later release (tickbase#4).
+- **Currencies.** Each Symbol's currency is tracked automatically from the same `since`, and `currencies` tracks more (case is kept: `GBp` is pence). Their FX Rates (`GET /v1/fx/rates`) are loaded by background jobs: a currency's `status` is `ready` (its rates from `since` are stored) or `queued` (read them later; `fx/rates` reports it `pending` until then). A sub-unit currency (`GBp`, `GBX`, `ZAc`, `ILA`) is tracked as its parent (`GBP`, `ZAR`, `ILS`); `USD` is the anchor and always `ready`. A currency Yahoo has no `<CCY>USD=X` pair for is untracked on its job's last retry.
 - At most 500 Symbols and 100 currencies per request.
 
 ### `POST /v1/bars/query`
@@ -87,6 +87,46 @@ POST /v1/bars/query
 - `status`: `ok`; `untracked` (no App tracks it; track it, then read again); `pending` (tracked, first load not finished; bars may be partial); `stale` (no new bars for about 10 trading days; still tracked and checked weekly, its history is kept).
 - `as_of` is the date of the last finished session included, across all Symbols (`null` when there are no bars).
 - At most 500 Symbols per request.
+
+### `GET /v1/splits?symbols=AAPL,SAN.MC`
+
+Stored Splits per Symbol, oldest first. **It never calls Yahoo.** Splits come with every Daily Bar fetch, so a Tracked Instrument's Splits cover its stored range (from its `since`). At most 500 Symbols.
+
+```json
+{
+  "splits": {
+    "AAPL": {"status": "ok", "splits": [{"date": "2020-08-31", "ratio": 4.0}]},
+    "SAN.MC": {"status": "ok", "splits": []},
+    "MSFT": {"status": "untracked", "splits": []}
+  }
+}
+```
+
+- `ratio` is new shares per old share: `4.0` for a 4-for-1 split, `0.1` for a 1-for-10 reverse split. The stored closes are already split-adjusted (AsisTrader ADR 0002); Splits are for expressing older quantities in the same basis.
+- `status` is the same as in `bars/query`.
+
+### `GET /v1/fx/rates?currencies=EUR,GBp&since=2026-12-08&until=2026-12-09`
+
+Stored FX Rates for many currencies over a range in one call: USD per unit of each currency, one value per day. **It never calls Yahoo.**
+
+```json
+{
+  "as_of": "2026-12-09",
+  "rates": {
+    "EUR": {"status": "ok", "date": ["2026-12-08", "2026-12-09"], "rate": [1.0542, 1.0561]},
+    "GBp": {"status": "ok", "date": ["2026-12-08", "2026-12-09"], "rate": [0.012703, 0.012711]},
+    "USD": {"status": "ok", "date": ["2026-12-08", "2026-12-09"], "rate": [1.0, 1.0]},
+    "CHF": {"status": "untracked", "date": [], "rate": []}
+  }
+}
+```
+
+- A rate is the day's close of Yahoo's `<CCY>USD=X` pair (finished sessions only; weekdays, as Yahoo's FX days). To convert between two currencies, triangulate: `amount × rate(from) / rate(to)`.
+- Currency codes are case-sensitive (`GBp` is pence). Sub-unit currencies (`GBp`, `GBX`, `ZAc`, `ILA`) are derived from their parent (`GBP / 100`) and never fetched as pairs. `USD` is the anchor: `1.0` on every weekday of the range up to the last finished day.
+- `since` and `until` are inclusive; without `until` the range is open-ended. A day without a rate (a holiday) is simply missing; use the latest earlier one.
+- `status`: `ok`; `untracked` (nothing tracks it: track it, or an Instrument quoted in it, then read again); `pending` (tracked, its first load hasn't finished; rates may be partial). A sub-unit has its parent's status.
+- `as_of` is the last date included across all currencies but USD (`null` when there are none).
+- At most 100 currencies per request.
 
 ### `GET /v1/instruments?symbols=SAN.MC,^GSPC`
 
@@ -133,23 +173,26 @@ With a valid App key (`X-App-Key`) it adds the [Nightly Run](#nightly-run)'s sta
       "already_queued": 0, "stale_skipped": 6
     },
     "failed": {"XYZ.MC": {"error": "ProviderError: history fetch failed for XYZ.MC: ...", "failed_at": "2026-12-15T01:31:02Z"}},
-    "stale": ["OLD.MC"]
+    "stale": ["OLD.MC"],
+    "failed_currencies": {}
   }
 }
 ```
 
-- `last_run`: the latest run. `queued` jobs so far `succeeded`, `failed` (retries spent) or are `pending` (waiting, running or retrying); `finished_at` is `null` until none is pending. `already_queued`: Symbols whose job was already waiting (from `track` or an earlier run), so nothing new was queued. `stale_skipped`: Stale Instruments not due for their weekly check. `null` before the first run.
+- `last_run`: the latest run. Its counts cover both kinds of job (Tracked Instruments and tracked currencies). `queued` jobs so far `succeeded`, `failed` (retries spent) or are `pending` (waiting, running or retrying); `finished_at` is `null` until none is pending. `already_queued`: Symbols (or currencies) whose job was already waiting (from `track` or an earlier run), so nothing new was queued. `stale_skipped`: Stale Instruments not due for their weekly check. `null` before the first run.
 - `failed`: tracked Symbols whose latest nightly job ended failed, with its last error. The next run queues them again; a later success clears them.
 - `stale`: the Stale Instruments.
+- `failed_currencies`: like `failed`, for tracked currencies.
 
 ## Nightly Run
 
-Tracked Instruments stay fresh without any App visiting. At **01:00 UTC, Tuesday to Saturday**, the worker's periodic task `nightly_sync` queues one `sync_instrument` job per Tracked Instrument; the worker then runs them one at a time. Each job fills the gap from what's stored up to the last finished session (a bar is stored once its date is before today in UTC, so at 01:00 UTC the previous weekday's session is finished on every exchange; Sunday and Monday would find nothing new). It also finishes any first load that never completed.
+Tracked Instruments and tracked currencies stay fresh without any App visiting. At **01:00 UTC, Tuesday to Saturday**, the worker's periodic task `nightly_sync` queues one `sync_instrument` job per Tracked Instrument and one `sync_currency` job per tracked currency; the worker then runs them one at a time. Each job fills the gap from what's stored up to the last finished session (a bar is stored once its date is before today in UTC, so at 01:00 UTC the previous weekday's session is finished on every exchange; Sunday and Monday would find nothing new). It also finishes any first load that never completed.
 
 - **Safe to repeat.** Jobs work out their gaps from what's stored and upsert by (Symbol, date), so a job that runs twice or dies halfway is harmless ([ADR 0001](docs/adr/0001-procrastinate-for-background-jobs.md)). A Symbol already waiting in the queue is not queued again (per-Symbol queueing lock).
 - **Failures.** A failing job retries with exponential backoff (6 attempts over about 23 minutes) and then ends `failed`; it shows in `/v1/status` and the next night's run queues it again. A job left `doing` by a dead worker is re-queued within 10 minutes. One failing Symbol never holds up the others.
 - **Stale Instruments** (no new Daily Bars for about 10 trading days, e.g. halted or delisted) are checked about weekly instead of nightly. Nothing is ever deleted: once one gets new bars it is checked nightly again.
-- Not yet: restating a series when a new Split or dividend arrives (tickbase#4), and FX Rates (tickbase#4).
+- **Restatement.** Yahoo restates every earlier bar when a Split or a dividend happens (raw closes by Splits, adjusted closes by both). So when a job's new bars bring a Split not stored yet or any dividend, it doesn't store them: it re-fetches the Instrument's whole stored range in one request and replaces the stored bars and Splits **in one transaction**. If the fetch or the write fails, the previous series stays exactly as it was (never half-restated), and the job's retry (or the next night) finds the same event and restates. A re-fetch that doesn't reach back to the earliest stored bar is refused rather than losing history: the job fails and shows in `/v1/status`. Dividend payers restate a few times a year; each is one Yahoo request per Instrument.
+- **FX Rates** follow the same gap logic (finished sessions only, safe to repeat, retries, outcome in `/v1/status`). A currency is never Stale.
 
 **Trigger a run by hand** (e.g. after downtime over 01:00 UTC), from the worker's container (or a checkout with the venv and `DATABASE_URL`):
 
@@ -157,7 +200,7 @@ Tracked Instruments stay fresh without any App visiting. At **01:00 UTC, Tuesday
 docker exec <tickbase-worker container> procrastinate --app=tickbase.queue.app defer tickbase.tasks.nightly_sync
 ```
 
-It fails with "already a job in the queue with the queueing lock nightly_sync" if a run is still waiting to start (add `--ignore-already-enqueued` to ignore that). Running it again after a run queues only the Symbols not already waiting, so it is always safe. Follow progress in `/v1/status` with an App key:
+It fails with "already a job in the queue with the queueing lock nightly_sync" if a run is still waiting to start (add `--ignore-already-enqueued` to ignore that). Running it again after a run queues only the Symbols and currencies not already waiting, so it is always safe. Follow progress in `/v1/status` with an App key:
 
 ```bash
 docker exec <asistrader backend container> curl -s -H "X-App-Key: <key>" http://<tickbase-api hostname>:8000/v1/status
