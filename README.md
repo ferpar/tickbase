@@ -85,8 +85,34 @@ POST /v1/bars/query
 - `fields`: any of `open`, `high`, `low`, `close`, `adj_close`, `volume`. `close` is the raw close (split-adjusted, not dividend-adjusted); `adj_close` is split- and dividend-adjusted (AsisTrader ADR 0002).
 - `since` and `until` are inclusive; without `until` the range is open-ended.
 - `status`: `ok`; `untracked` (no App tracks it; track it, then read again); `pending` (tracked, first load not finished; bars may be partial); `stale` (no new bars for about 10 trading days; still tracked and checked weekly, its history is kept).
+- `include_prior: true` starts each series with the Symbol's latest stored bar before `since` (however old), when there is one, so a reader gets the session before the range (e.g. the previous close) in the same call. That entry is dated before `since`. Off by default. To get only the last bar before a day, ask for `since` = `until` = that day and keep the entry dated before it.
+
+  ```http
+  POST /v1/bars/query
+
+  {"symbols": ["SAN.MC"], "since": "2026-12-05", "until": "2026-12-08", "fields": ["close"], "include_prior": true}
+  ```
+
+  ```json
+  {"as_of": "2026-12-08", "bars": {"SAN.MC": {"status": "ok", "date": ["2026-12-04", "2026-12-07", "2026-12-08"], "close": [10.18, 10.21, 10.34]}}}
+  ```
 - `as_of` is the date of the last finished session included, across all Symbols (`null` when there are no bars).
 - At most 500 Symbols per request.
+
+### `GET /v1/bars/bounds?symbols=SAN.MC,AAPL`
+
+Each Symbol's stored date range: the dates of its first and last stored Daily Bar, whatever `since` it was tracked from (`null` when nothing is stored). **It never calls Yahoo.** At most 500 Symbols.
+
+```json
+{
+  "bounds": {
+    "SAN.MC": {"status": "ok", "first": "2000-01-03", "last": "2026-12-11"},
+    "AAPL": {"status": "untracked", "first": null, "last": null}
+  }
+}
+```
+
+- `status` is the same as in `bars/query`.
 
 ### `GET /v1/splits?symbols=AAPL,SAN.MC`
 
