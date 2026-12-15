@@ -9,10 +9,9 @@ from datetime import date
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, status
-from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, field_validator
 
-from tickbase import fx, instruments, tasks, tracking, yahoo
+from tickbase import fx, instruments, tasks, yahoo
 from tickbase.auth import CurrentApp
 from tickbase.instruments import FactsErrorCode
 from tickbase.symbols import normalize_symbols
@@ -160,31 +159,14 @@ async def track(body: TrackRequest, caller: CurrentApp) -> TrackResponse:
     `since`; a sub-unit currency (GBp) is tracked as its parent (GBP).
 
     Of the Symbols that need a load, the first `TRACK_INLINE_LIMIT` are loaded
-    before the call returns; the rest are queued. Async route: jobs are
-    deferred on the event loop, blocking work runs on the threadpool.
+    before the call returns; the rest are queued (`tasks.track_and_load`).
+    Async route: jobs are deferred on the event loop, blocking work runs in
+    threads.
     """
-    symbols = normalize_symbols(body.symbols)
-    needs_load = await run_in_threadpool(tracking.record, symbols, body.currencies, body.since)
-    inline = needs_load[: tracking.TRACK_INLINE_LIMIT]
-    queued = needs_load[tracking.TRACK_INLINE_LIMIT :]
-
-    statuses = {s: "ready" for s in symbols}
-    # Queue first, so the worker starts on them while the inline loads run.
-    for symbol in queued:
-        await tasks.queue_sync(symbol)
-        statuses[symbol] = "queued"
-    for symbol in inline:
-        outcome = await run_in_threadpool(tracking.load_inline, symbol)
-        if outcome == "queued":
-            await tasks.queue_sync(symbol)
-        statuses[symbol] = outcome
-
-    # FX Rates are loaded by jobs: the currencies asked for, and those of the
-    # Symbols whose facts are stored by now (a queued Symbol's job queues
-    # its own currency once its facts are known).
-    loading = set(await tasks.queue_currency_loads(currencies=body.currencies, symbols=symbols))
+    result = await tasks.track_and_load(normalize_symbols(body.symbols), body.currencies, body.since)
+    loading = set(result.loading_currencies)
     return TrackResponse(
-        symbols={s: SymbolTrackOut(status=st) for s, st in statuses.items()},
+        symbols={s: SymbolTrackOut(status=st) for s, st in result.symbols.items()},
         currencies={
             c: CurrencyTrackOut(status="queued" if fx.normalize(c)[0] in loading else "ready")
             for c in body.currencies

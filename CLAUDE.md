@@ -25,6 +25,7 @@ APP_KEYS=... docker compose -f docker-compose.yml -f docker-compose.dev.yml up -
 .venv/bin/procrastinate --app=tickbase.queue.app defer tickbase.tasks.nightly_sync  # Trigger a Nightly Run by hand
 
 .venv/bin/python -m tickbase.auth <app-name>           # New App key + its APP_KEYS entry
+ASISTRADER_DATABASE_URL=postgresql://... .venv/bin/python -m tickbase.seed plan|run|report|compare  # Seed from AsisTrader (README)
 ```
 
 ## Architecture (`src/tickbase/`)
@@ -42,7 +43,8 @@ APP_KEYS=... docker compose -f docker-compose.yml -f docker-compose.dev.yml up -
 - `nightly.py`: the Nightly Run. Which Tracked Instruments are due (`is_due`: all but Stale ones, which are checked weekly), recording a run and each job's outcome, and the report `/v1/status` shows.
 - `instruments.py`: stored facts, with live lookup (and storing) for Symbols not stored yet. `bars.py`: the `bars/query` read and the per-Symbol `statuses` shared with `splits`; never calls the provider.
 - `queue.py`: the procrastinate `App` (PsycopgConnector on `DATABASE_URL`), shared by api and worker; `DEFAULT_RETRY` is the backoff for sync tasks.
-- `tasks.py`: worker tasks. `sync_instrument` (queued by `track` and the Nightly Run with a per-Symbol queueing lock, `DEFAULT_RETRY`, `pass_context` to know its last attempt; once ready it queues its currency's load if needed), `sync_currency` (the same per currency, queued by `track`, `sync_instrument` and the Nightly Run), `nightly_sync` (periodic, 01:00 UTC Tuesday to Saturday: queues one `sync_instrument` per due Tracked Instrument and one `sync_currency` per tracked currency), and queue maintenance (re-queue stalled jobs every 10 min, prune old finished jobs nightly). Sync tasks are `async` and run the blocking loaders with `asyncio.to_thread`, so they can defer jobs.
+- `tasks.py`: worker tasks, and `track_and_load` (what `track` does: record, load the first few inline, queue the rest; shared by the api and the seed). `sync_instrument` (queued by `track` and the Nightly Run with a per-Symbol queueing lock, `DEFAULT_RETRY`, `pass_context` to know its last attempt; once ready it queues its currency's load if needed), `sync_currency` (the same per currency, queued by `track`, `sync_instrument` and the Nightly Run), `nightly_sync` (periodic, 01:00 UTC Tuesday to Saturday: queues one `sync_instrument` per due Tracked Instrument and one `sync_currency` per tracked currency), and queue maintenance (re-queue stalled jobs every 10 min, prune old finished jobs nightly). Sync tasks are `async` and run the blocking loaders with `asyncio.to_thread`, so they can defer jobs.
+- `seed.py`: the one-off seed from AsisTrader (`python -m tickbase.seed`). Reads only the list of what to track (tickers, benchmarks, FX currencies, each from its earliest stored date) from AsisTrader's database over a read-only session (`source_engine`: `default_transaction_read_only=on`); `run` tracks through `tasks.track_and_load` with no inline loads; `report` and `compare` read only. Tests: `tests/test_seed.py` (an AsisTrader-shaped database next to the test database).
 - `config.py`: pydantic-settings (`DATABASE_URL`, `APP_KEYS`).
 - `alembic/`: two revision branches, `tickbase` (ours, `alembic/versions/`) and `procrastinate` (bundled with the library). Always upgrade with `heads`. Autogenerate compares against `schema.metadata` and ignores `procrastinate_*` tables.
 

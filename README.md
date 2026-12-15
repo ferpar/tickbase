@@ -247,6 +247,48 @@ Tickbase is its own Coolify resource, deployed from this repo's `docker-compose.
 
 The compose services are named `tickbase-*` because, on the shared network, service names from every attached resource share one DNS space; a plain `db` would collide with AsisTrader's.
 
+## Seeding from AsisTrader
+
+A one-off command tracks everything AsisTrader stores and lets the provider **re-download all its history**: every ticker and every benchmark (as an index Instrument) from its earliest stored bar, and every currency in AsisTrader's `fx_rates` from its earliest rate. **Nothing is copied**: AsisTrader's bars include provisional closes from syncs that ran mid-session, and nothing marks which rows they are. The seed reads only the list of what to track, over a read-only session.
+
+```bash
+python -m tickbase.seed plan      # what would be tracked, from when, and what Tickbase already has (reads only)
+python -m tickbase.seed run       # track it all; loads run as background jobs
+python -m tickbase.seed report    # once the jobs finish: each series' status, what couldn't load, what starts later (reads only)
+python -m tickbase.seed compare   # days whose raw close (or FX Rate) differs from AsisTrader's (reads only)
+python -m tickbase.seed compare --tolerance 0.0005 --worst 50
+```
+
+AsisTrader's database comes from `ASISTRADER_DATABASE_URL` (or `--source-url`), a `postgresql://user:password@host:port/db` URL; Tickbase's from `DATABASE_URL`, as for the api.
+
+- **`run`** goes through `track`'s own path with nothing loaded inline: every load is a `sync_instrument` or `sync_currency` job, which the worker runs one at a time (provider pace, 2 GB host). It is safe to repeat: a series already loaded, or whose job is already waiting, queues nothing. A series that didn't load (its job failed, or the provider didn't know the Symbol and its job untracked it) is tried again. Follow progress with `report` or `/v1/status`; with about 300 series it takes a while.
+- **`report`** says how many jobs are still waiting; it is final once none is. *Not loaded* lists Symbols the provider doesn't know (untracked by their job) and first loads whose retries ran out; *starts later* lists series whose history in Tickbase begins after AsisTrader's (history the provider no longer serves).
+- **`compare`** compares, per series and on the days both store, Tickbase's raw close with AsisTrader's `market_data.close` (benchmarks: `benchmark_market_data.close`; currencies: `fx_rates.rate_to_usd`), with a relative tolerance (default `0.0001`). It lists the series that differ and the worst differences. Differences are expected only where AsisTrader holds a provisional bar, so the count measures how many it still has.
+- **Read-only.** The seed runs only `SELECT`s on AsisTrader's database, and opens its session with `default_transaction_read_only=on`, so Postgres refuses any write on it. For a second guard, connect as a role that can only read those five tables:
+  ```sql
+  CREATE ROLE tickbase_seed LOGIN PASSWORD '...';
+  GRANT CONNECT ON DATABASE <asistrader db> TO tickbase_seed;
+  GRANT USAGE ON SCHEMA public TO tickbase_seed;
+  GRANT SELECT ON tickers, market_data, benchmarks, benchmark_market_data, fx_rates TO tickbase_seed;
+  ```
+
+**On Coolify**, run it from the worker's container (it has the code and `DATABASE_URL`). AsisTrader's database must be reachable from there: both resources on the predefined network (see [Deploying](#deploying-on-coolify), step 3). Its compose service is `db`, so its container is typically `db-<AsisTrader resource uuid>`; check the name and that it answers:
+
+```bash
+docker ps --format '{{.Names}}' | grep '^db-'
+docker exec <tickbase-worker container> python -c "import socket; print(socket.gethostbyname('<that name>'))"
+```
+
+Then, passing the URL as an environment variable (it stays out of the shell history of the container and out of `ps`):
+
+```bash
+docker exec -it -e ASISTRADER_DATABASE_URL='postgresql://<user>:<password>@<db container>:5432/<db>' \
+  <tickbase-worker container> python -m tickbase.seed plan
+# then `run`, later `report` (until no job is waiting), then `compare`
+```
+
+The command is a short-lived second Python process in the worker's container (it imports the same libraries as the api, so expect a similar footprint while it runs); the loads themselves run in the worker, one at a time.
+
 ## Development
 
 See [CLAUDE.md](CLAUDE.md) for commands and architecture.
