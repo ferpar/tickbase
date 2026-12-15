@@ -74,26 +74,43 @@ def statuses(conn: Connection, symbols: list[str]) -> dict[str, Status]:
     return out
 
 
-def query(symbols: list[str], since: date, until: date | None, fields: list[Field]) -> BarsResult:
+def query(
+    symbols: list[str], since: date, until: date | None, fields: list[Field], include_prior: bool = False
+) -> BarsResult:
     """Stored bars of each Symbol (already normalized) dated `since`..`until`
-    (inclusive; open-ended without `until`), one list per field."""
+    (inclusive; open-ended without `until`), one list per field.
+
+    With `include_prior`, each series starts with the Symbol's latest stored
+    bar before `since` (however old) when there is one, so a reader gets the
+    session before the range (e.g. the previous close) in the same call.
+    """
     with db.engine().connect() as conn:
         status = statuses(conn, symbols)
         known = [s for s in symbols if status[s] != "untracked"]
         rows = []
+        prior: dict[str, sa.Row] = {}
         if known:
+            columns = (daily_bars.c.symbol, daily_bars.c.date, *(daily_bars.c[f] for f in fields))
             conditions = [daily_bars.c.symbol.in_(known), daily_bars.c.date >= since]
             if until is not None:
                 conditions.append(daily_bars.c.date <= until)
             rows = conn.execute(
-                sa.select(daily_bars.c.symbol, daily_bars.c.date, *(daily_bars.c[f] for f in fields))
-                .where(*conditions)
-                .order_by(daily_bars.c.symbol, daily_bars.c.date)
+                sa.select(*columns).where(*conditions).order_by(daily_bars.c.symbol, daily_bars.c.date)
             ).all()
+            if include_prior:
+                prior = {
+                    row.symbol: row
+                    for row in conn.execute(
+                        sa.select(*columns)
+                        .distinct(daily_bars.c.symbol)
+                        .where(daily_bars.c.symbol.in_(known), daily_bars.c.date < since)
+                        .order_by(daily_bars.c.symbol, daily_bars.c.date.desc())
+                    )
+                }
 
     series = {symbol: Series(status=status[symbol], columns={f: [] for f in fields}) for symbol in symbols}
     as_of: date | None = None
-    for row in rows:
+    for row in [*prior.values(), *rows]:
         s = series[row.symbol]
         s.dates.append(row.date)
         for i, f in enumerate(fields, start=2):
@@ -101,3 +118,34 @@ def query(symbols: list[str], since: date, until: date | None, fields: list[Fiel
         if as_of is None or row.date > as_of:
             as_of = row.date
     return BarsResult(as_of=as_of, series=series)
+
+
+@dataclass(frozen=True)
+class Bounds:
+    status: Status
+    # The dates of the first and last stored bar; None when none is stored.
+    first: date | None = None
+    last: date | None = None
+
+
+def bounds(symbols: list[str]) -> dict[str, Bounds]:
+    """Each Symbol's (already normalized) stored date range, whatever its
+    `since`: one grouped query, no bars read."""
+    with db.engine().connect() as conn:
+        status = statuses(conn, symbols)
+        known = [s for s in symbols if status[s] != "untracked"]
+        ranges: dict[str, tuple[date, date]] = {}
+        if known:
+            ranges = {
+                row.symbol: (row.first, row.last)
+                for row in conn.execute(
+                    sa.select(
+                        daily_bars.c.symbol,
+                        sa.func.min(daily_bars.c.date).label("first"),
+                        sa.func.max(daily_bars.c.date).label("last"),
+                    )
+                    .where(daily_bars.c.symbol.in_(known))
+                    .group_by(daily_bars.c.symbol)
+                )
+            }
+    return {symbol: Bounds(status[symbol], *ranges.get(symbol, (None, None))) for symbol in symbols}
