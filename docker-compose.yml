@@ -35,6 +35,11 @@ services:
     # Applies Tickbase's and procrastinate's migrations, then serves.
     command: >
       sh -c "alembic upgrade heads && uvicorn tickbase.main:app --host 0.0.0.0 --port 8000 --workers $${WEB_CONCURRENCY}"
+    # Reachable on the Docker network only. Coolify's proxy forwards the
+    # domain to it (the `:8000` in the domain field); never publish it with
+    # `ports:`, which would bypass the host firewall.
+    expose:
+      - "8000"
     depends_on:
       tickbase-db:
         condition: service_healthy
