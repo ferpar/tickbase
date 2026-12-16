@@ -1,4 +1,5 @@
-# Local overlay: publishes the api and db on localhost only.
+# Local overlay: publishes the api and db on localhost only, and serves the
+# api docs.
 #   docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
 # Not used by Coolify.
 
@@ -9,3 +10,5 @@ services:
   tickbase-api:
     ports:
       - "127.0.0.1:8010:8000"
+    environment:
+      DOCS_ENABLED: "true"   # http://127.0.0.1:8010/docs

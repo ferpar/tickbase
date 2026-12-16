@@ -8,6 +8,7 @@ from fastapi import FastAPI
 from tickbase import __version__
 from tickbase.api import bars, fx, instruments, quotes, splits, status
 from tickbase.auth import configured_apps
+from tickbase.config import get_settings
 from tickbase.queue import app as queue_app
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(name)s:%(message)s")
@@ -26,10 +27,21 @@ async def lifespan(_: FastAPI):
         yield
 
 
-app = FastAPI(title="Tickbase", version=__version__, lifespan=lifespan)
-app.include_router(status.router, prefix="/v1", tags=["status"])
-app.include_router(quotes.router, prefix="/v1", tags=["quotes"])
-app.include_router(instruments.router, prefix="/v1", tags=["instruments"])
-app.include_router(bars.router, prefix="/v1", tags=["bars"])
-app.include_router(splits.router, prefix="/v1", tags=["splits"])
-app.include_router(fx.router, prefix="/v1", tags=["fx"])
+def create_app(docs_enabled: bool) -> FastAPI:
+    """The api. `docs_enabled` serves /docs, /redoc and /openapi.json
+    (`DOCS_ENABLED`); otherwise they are 404."""
+    docs = {} if docs_enabled else {"docs_url": None, "redoc_url": None, "openapi_url": None}
+    app = FastAPI(title="Tickbase", version=__version__, lifespan=lifespan, **docs)
+    for router, tag in (
+        (status.router, "status"),
+        (quotes.router, "quotes"),
+        (instruments.router, "instruments"),
+        (bars.router, "bars"),
+        (splits.router, "splits"),
+        (fx.router, "fx"),
+    ):
+        app.include_router(router, prefix="/v1", tags=[tag])
+    return app
+
+
+app = create_app(get_settings().docs_enabled)

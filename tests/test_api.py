@@ -1,3 +1,5 @@
+import pytest
+
 from tests.conftest import TEST_KEYS
 
 
@@ -141,3 +143,32 @@ def test_facts_request_is_capped(client, yahoo, auth_headers):
     response = client.get("/v1/instruments", params={"symbols": symbols}, headers=auth_headers)
     assert response.status_code == 422
     assert yahoo.provider_calls == 0
+
+
+# ── API docs are opt-in (DOCS_ENABLED) ──
+
+DOCS_PATHS = ["/docs", "/redoc", "/openapi.json"]
+
+
+@pytest.mark.parametrize("path", DOCS_PATHS)
+def test_api_docs_are_off_by_default(path):
+    from fastapi.testclient import TestClient
+
+    from tickbase.config import Settings
+    from tickbase.main import create_app
+
+    assert Settings(_env_file=None).docs_enabled is False
+    assert TestClient(create_app(docs_enabled=False)).get(path).status_code == 404
+
+
+@pytest.mark.parametrize("path", DOCS_PATHS)
+def test_api_docs_are_served_when_enabled(path):
+    from fastapi.testclient import TestClient
+
+    from tickbase.main import create_app
+
+    assert TestClient(create_app(docs_enabled=True)).get(path).status_code == 200
+
+
+def test_disabling_the_docs_keeps_the_api(client):
+    assert client.get("/v1/status").status_code == 200

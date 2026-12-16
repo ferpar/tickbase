@@ -1,11 +1,12 @@
 # Production shape, deployed on Coolify as a Docker Compose resource (see
-# README). Nothing is published: Apps reach `tickbase-api` over Coolify's
-# shared network, and Docker-published ports bypass the host firewall anyway.
-# For local access, add docker-compose.dev.yml (see CLAUDE.md).
+# README). Nothing is published: Apps reach `tickbase-api` over HTTPS at the
+# domain Coolify's proxy gives it, with their App key (Docker-published ports
+# would bypass the host firewall anyway). For local access, add
+# docker-compose.dev.yml (see CLAUDE.md).
 #
-# Service names carry a `tickbase-` prefix because on Coolify's predefined
-# network the service names of every attached resource share one DNS space,
-# so a plain `db` or `api` can collide with another stack (AsisTrader has a `db`).
+# Service names carry a `tickbase-` prefix so they can't collide with another
+# stack's (AsisTrader has a `db`) when the resource joins a shared Docker
+# network, as the seed does for a while (see README).
 
 services:
   tickbase-db:
@@ -34,6 +35,11 @@ services:
     # Applies Tickbase's and procrastinate's migrations, then serves.
     command: >
       sh -c "alembic upgrade heads && uvicorn tickbase.main:app --host 0.0.0.0 --port 8000 --workers $${WEB_CONCURRENCY}"
+    # Reachable on the Docker network only. Coolify's proxy forwards the
+    # domain to it (the `:8000` in the domain field); never publish it with
+    # `ports:`, which would bypass the host firewall.
+    expose:
+      - "8000"
     depends_on:
       tickbase-db:
         condition: service_healthy

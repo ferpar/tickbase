@@ -16,6 +16,11 @@ class Settings(BaseSettings):
     # Comma-separated `name:sha256hex` pairs, one per App. See tickbase.auth.
     app_keys: str = ""
 
+    # Serve the interactive API docs (/docs, /redoc, /openapi.json). Off by
+    # default: the api is public, and its shape is no one else's business.
+    # docker-compose.dev.yml turns it on.
+    docs_enabled: bool = False
+
     @property
     def sqlalchemy_url(self) -> str:
         return to_sqlalchemy_url(self.database_url)
