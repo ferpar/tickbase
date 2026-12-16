@@ -106,3 +106,40 @@ def test_missing_currency_still_returns_price(yahoo):
 )
 def test_normalize_symbols(raw, expected):
     assert normalize_symbols(raw) == expected
+
+
+def test_concurrent_requests_download_one_at_a_time(yahoo):
+    import threading
+    import time
+
+    in_flight = 0
+    peak = 0
+    count_lock = threading.Lock()
+    download = yahoo.download
+
+    def slow_download(tickers, **kwargs):
+        nonlocal in_flight, peak
+        with count_lock:
+            in_flight += 1
+            peak = max(peak, in_flight)
+        time.sleep(0.05)
+        with count_lock:
+            in_flight -= 1
+        return download(tickers, **kwargs)
+
+    yahoo.download = slow_download
+    batches = [["AAPL"], ["SAN.MC"], ["^GSPC"], ["NOPE"]]
+    results: list[dict] = [{}] * len(batches)
+
+    def ask(i: int) -> None:
+        results[i] = get_quotes(batches[i])
+
+    threads = [threading.Thread(target=ask, args=(i,)) for i in range(len(batches))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert peak == 1
+    assert results[0] == {"AAPL": Quote(price=231.5, currency="USD")}
+    assert results[3] == {"NOPE": QuoteError("no_price")}

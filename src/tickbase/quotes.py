@@ -36,6 +36,13 @@ QUOTE_CACHE_TTL_SECONDS = 60
 # unbounded one holds that thread until Yahoo answers or the socket dies.
 QUOTE_FETCH_TIMEOUT_SECONDS = 20
 
+# One Yahoo download at a time per process. Two concurrent `yf.download`
+# calls (two Apps, or the radar and the trades table loading at once) slow
+# each other down about threefold: in production a chunk of 30 took ~3.5 s
+# alone but 9–30 s with a second running. Queued requests wait a few seconds
+# instead.
+_download_lock = threading.Lock()
+
 CURRENCY_CACHE_TTL_SECONDS = 24 * 60 * 60
 CURRENCY_LOOKUP_THREADS = 8
 
@@ -141,15 +148,16 @@ def _last_close(df: pd.DataFrame, symbol: str) -> float | None:
 def _fetch_chunk(symbols: list[str]) -> dict[str, QuoteResult]:
     """Fetch one chunk via yf.download. Returns a result for every Symbol."""
     try:
-        df = yf.download(
-            tickers=symbols,
-            period="1d",
-            progress=False,
-            group_by="ticker",
-            auto_adjust=False,
-            threads=True,
-            timeout=QUOTE_FETCH_TIMEOUT_SECONDS,
-        )
+        with _download_lock:
+            df = yf.download(
+                tickers=symbols,
+                period="1d",
+                progress=False,
+                group_by="ticker",
+                auto_adjust=False,
+                threads=True,
+                timeout=QUOTE_FETCH_TIMEOUT_SECONDS,
+            )
     except Exception:
         logger.exception("yfinance download failed for %s", symbols)
         return {s: QuoteError("fetch_failed") for s in symbols}
