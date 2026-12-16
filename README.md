@@ -4,7 +4,7 @@ The market-data service shared by AsisTrader and future apps (see [GLOSSARY.md](
 
 ## API
 
-Everything is under `/v1`. Requests carry the App's key in the `X-App-Key` header; a missing or unknown key gets `401`.
+Everything is under `/v1`, over HTTPS at Tickbase's domain (see [Deploying](#deploying-on-coolify)). Requests carry the App's key in the `X-App-Key` header; a missing or unknown key gets `401`. The interactive docs (`/docs`, `/redoc`, `/openapi.json`) are off unless `DOCS_ENABLED=true`, which the local overlay sets.
 
 ### `POST /v1/quotes`
 
@@ -238,7 +238,7 @@ docker exec <tickbase-worker container> procrastinate --app=tickbase.queue.app d
 It fails with "already a job in the queue with the queueing lock nightly_sync" if a run is still waiting to start (add `--ignore-already-enqueued` to ignore that). Running it again after a run queues only the Symbols and currencies not already waiting, so it is always safe. Follow progress in `/v1/status` with an App key:
 
 ```bash
-docker exec <asistrader backend container> curl -s -H "X-App-Key: <key>" http://<tickbase-api hostname>:8000/v1/status
+curl -s -H "X-App-Key: <key>" https://<tickbase domain>/v1/status
 ```
 
 ## App keys
@@ -259,28 +259,26 @@ It prints the key (give it to the App, e.g. as AsisTrader's market-data key sett
 
 ## Deploying on Coolify
 
-Tickbase is its own Coolify resource, deployed from this repo's `docker-compose.yml`. It has **no public domain**: Apps reach it over Coolify's shared Docker network.
+Tickbase is its own Coolify resource, deployed from this repo's `docker-compose.yml`. Apps reach it over **HTTPS at a public domain**, through Coolify's proxy, with their App key. Only `/v1/status` answers without one, and it reveals only the version and whether the queue is up.
 
 1. **New resource** → this repository → build pack **Docker Compose**, compose file `docker-compose.yml`.
-2. **No domain.** Leave the domain of every service empty (`tickbase-api` included). Nothing in the compose file publishes ports.
-3. **Advanced → "Connect to predefined network"**: enable it, so the services join the destination's shared network. AsisTrader's resource must be on the same network: enable the option on AsisTrader's resource too if it isn't already.
+2. **Domain.** Give the `tickbase-api` service a domain with its container port, e.g. `https://tickbase.example.com:8000`: the `:8000` tells the proxy which port to forward to; the public URL stays plain `https://tickbase.example.com`. The proxy issues the Let's Encrypt certificate (the domain's DNS must point at the server first). Leave `tickbase-db` and `tickbase-worker` without a domain. Nothing in the compose file publishes ports.
+3. **No shared network.** Leave Advanced → "Connect to predefined network" off. (The seed joins AsisTrader's network for a while; see [Seeding](#seeding-from-asistrader).)
 4. **Environment variables** (Coolify creates them from the compose file):
-   - `APP_KEYS`: the `name:digest` entries (see above).
+   - `APP_KEYS`: the `name:digest` entries (see [App keys](#app-keys)).
    - `POSTGRES_PASSWORD`: set a strong one **before the first deploy**. Postgres applies it only when it creates the volume; changing it later requires `ALTER USER` inside the database.
    - `WEB_CONCURRENCY` (default `1`) and `MALLOC_ARENA_MAX` (default `2`): leave as is on a 2 GB host.
+   - Leave `DOCS_ENABLED` unset, so the api docs stay off.
 5. **Deploy.** The api applies the migrations (procrastinate's and Tickbase's) and starts; the worker starts once the api is healthy. Check that all three services are healthy, and that the worker's log shows `Starting worker on all queues`.
-6. **Find and verify the hostname.** On the predefined network Coolify may prefix or suffix container names (typically `<service>-<resource uuid>`), so check the real name rather than assuming `tickbase-api`:
+6. **Verify from anywhere**, with the App's key:
    ```bash
-   docker ps --format '{{.Names}}' | grep tickbase-api
-   # from inside AsisTrader's backend container:
-   docker exec <asistrader backend container> curl -s http://<that name>:8000/v1/status
+   curl -s https://tickbase.example.com/v1/status                          # {"status": "ok", ...}
+   curl -s -H "X-App-Key: <key>" https://tickbase.example.com/v1/status    # adds the Nightly Run's state
+   curl -s -o /dev/null -w '%{http_code}\n' https://tickbase.example.com/docs   # 404
    ```
-   Use whichever name answers with `{"status": "ok", ...}` (the bare service name `tickbase-api` may also resolve; prefer the full container name if both do, since it can't collide with another resource).
-7. **Give it to AsisTrader** as `MARKET_DATA_URL=http://<verified hostname>:8000`, plus the App key from step 4, and record the verified hostname here:
+7. **Give it to AsisTrader** as `MARKET_DATA_URL=https://tickbase.example.com` (no `/v1`), plus the App key, and record the URL here:
 
-   > Verified hostname: _not yet deployed_
-
-The compose services are named `tickbase-*` because, on the shared network, service names from every attached resource share one DNS space; a plain `db` would collide with AsisTrader's.
+   > Public URL: _not yet deployed_
 
 ## Seeding from AsisTrader
 
@@ -307,20 +305,24 @@ AsisTrader's database comes from `ASISTRADER_DATABASE_URL` (or `--source-url`), 
   GRANT SELECT ON tickers, market_data, benchmarks, benchmark_market_data, fx_rates TO tickbase_seed;
   ```
 
-**On Coolify**, run it from the worker's container (it has the code and `DATABASE_URL`). AsisTrader's database must be reachable from there: both resources on the predefined network (see [Deploying](#deploying-on-coolify), step 3). Its compose service is `db`, so its container is typically `db-<AsisTrader resource uuid>`; check the name and that it answers:
+**On Coolify**, run it from the worker's container (it has the code and `DATABASE_URL`). AsisTrader's database has no public address, so connect the worker to AsisTrader's Docker network for the seed, on the server, without redeploying anything:
 
 ```bash
-docker ps --format '{{.Names}}' | grep '^db-'
-docker exec <tickbase-worker container> python -c "import socket; print(socket.gethostbyname('<that name>'))"
+docker ps --format '{{.Names}}' | grep -E '^(tickbase-worker|db)-'      # the worker, and AsisTrader's db (db-<AsisTrader resource uuid>-...)
+docker inspect <asistrader db container> --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}'   # its network: AsisTrader's resource uuid
+docker network connect <that network> <tickbase-worker container>
+docker exec <tickbase-worker container> python -c "import socket; print(socket.gethostbyname('db'))"   # answers: reachable as `db`
 ```
 
 Then, passing the URL as an environment variable (it stays out of the shell history of the container and out of `ps`):
 
 ```bash
-docker exec -it -e ASISTRADER_DATABASE_URL='postgresql://<user>:<password>@<db container>:5432/<db>' \
+docker exec -it -e ASISTRADER_DATABASE_URL='postgresql://<user>:<password>@db:5432/<db>' \
   <tickbase-worker container> python -m tickbase.seed plan
 # then `run`, later `report` (until no job is waiting), then `compare`
 ```
+
+When you're done with `compare`, disconnect it: `docker network disconnect <that network> <tickbase-worker container>`. A redeploy of Tickbase also drops the connection, since it recreates the container; reconnect it to run `report` or `compare` again.
 
 The command is a short-lived second Python process in the worker's container (it imports the same libraries as the api, so expect a similar footprint while it runs); the loads themselves run in the worker, one at a time.
 
