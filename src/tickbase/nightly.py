@@ -1,6 +1,6 @@
 """The Nightly Run: Tracked Instruments stay fresh without any App visiting.
 
-Around 01:00 UTC from Tuesday to Saturday (`NIGHTLY_CRON`), the
+Around 05:00 UTC from Tuesday to Saturday (`NIGHTLY_CRON`), the
 `nightly_sync` periodic task (`tickbase.tasks`) starts a run: it records the
 run, picks the Tracked Instruments that are due, and queues one
 `sync_instrument` job per Symbol with the per-Symbol queueing lock, so a
@@ -10,9 +10,14 @@ works out its own gaps from what is stored, so it fills the forward gap up to
 the last finished session, finishes a first load that never completed, and is
 harmless when it runs twice or dies halfway (ADR 0001).
 
-Why 01:00 UTC, Tuesday to Saturday: a bar is stored only once its date is
-before today in UTC (`finished_bars`), so at 01:00 UTC every exchange's
-previous weekday session is finished and storable. Tuesday's run brings in
+Why 05:00 UTC, Tuesday to Saturday: a bar is stored only once its date is
+before today in UTC (`finished_bars`), so from 00:00 UTC every exchange's
+previous weekday session is finished and storable. But Yahoo adds a session's
+daily bar to its history some hours after the close: at 01:00 UTC (20:00 in
+New York) it still answered some Symbols (^GSPC, ^TWII, a few OTC stocks)
+with the previous day's bar, so that run stored nothing new for them and they
+stayed a day behind. By the next morning Yahoo had them; 05:00 UTC (midnight
+in New York) leaves hours of margin after the US close. Tuesday's run brings in
 Monday's session, ..., Saturday's run Friday's. Sunday and Monday would find
 nothing new.
 
@@ -54,8 +59,8 @@ from tickbase.schema import (
     tracked_instruments,
 )
 
-# Minute, hour, day of month, month, day of week (UTC): 01:00, Tuesday to Saturday.
-NIGHTLY_CRON = "0 1 * * 2-6"
+# Minute, hour, day of month, month, day of week (UTC): 05:00, Tuesday to Saturday.
+NIGHTLY_CRON = "0 5 * * 2-6"
 
 # A Stale Instrument is checked about weekly instead of nightly.
 STALE_CHECK_INTERVAL_DAYS = 7

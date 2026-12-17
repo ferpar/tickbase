@@ -203,7 +203,7 @@ With a valid App key (`X-App-Key`) it adds the [Nightly Run](#nightly-run)'s sta
   "status": "ok", "version": "0.1.0", "queue": "ok",
   "nightly": {
     "last_run": {
-      "started_at": "2026-12-15T01:00:00.12Z", "finished_at": "2026-12-15T01:07:41.03Z",
+      "started_at": "2026-12-15T05:00:00.12Z", "finished_at": "2026-12-15T05:07:41.03Z",
       "queued": 270, "succeeded": 269, "failed": 1, "pending": 0,
       "already_queued": 0, "stale_skipped": 6
     },
@@ -221,7 +221,7 @@ With a valid App key (`X-App-Key`) it adds the [Nightly Run](#nightly-run)'s sta
 
 ## Nightly Run
 
-Tracked Instruments and tracked currencies stay fresh without any App visiting. At **01:00 UTC, Tuesday to Saturday**, the worker's periodic task `nightly_sync` queues one `sync_instrument` job per Tracked Instrument and one `sync_currency` job per tracked currency; the worker then runs them one at a time. Each job fills the gap from what's stored up to the last finished session (a bar is stored once its date is before today in UTC, so at 01:00 UTC the previous weekday's session is finished on every exchange; Sunday and Monday would find nothing new). It also finishes any first load that never completed.
+Tracked Instruments and tracked currencies stay fresh without any App visiting. At **05:00 UTC, Tuesday to Saturday**, the worker's periodic task `nightly_sync` queues one `sync_instrument` job per Tracked Instrument and one `sync_currency` job per tracked currency; the worker then runs them one at a time. Each job fills the gap from what's stored up to the last finished session (a bar is stored once its date is before today in UTC, so the previous weekday's session is finished on every exchange; Sunday and Monday would find nothing new). Not earlier: Yahoo adds a session's daily bar to its history some hours after the close, and at 01:00 UTC it still answered some Symbols (^GSPC, ^TWII, a few OTC stocks) with the previous day's bar. It also finishes any first load that never completed.
 
 - **Safe to repeat.** Jobs work out their gaps from what's stored and upsert by (Symbol, date), so a job that runs twice or dies halfway is harmless ([ADR 0001](docs/adr/0001-procrastinate-for-background-jobs.md)). A Symbol already waiting in the queue is not queued again (per-Symbol queueing lock).
 - **Failures.** A failing job retries with exponential backoff (6 attempts over about 23 minutes) and then ends `failed`; it shows in `/v1/status` and the next night's run queues it again. A job left `doing` by a dead worker is re-queued within 10 minutes. One failing Symbol never holds up the others.
@@ -229,7 +229,7 @@ Tracked Instruments and tracked currencies stay fresh without any App visiting. 
 - **Restatement.** Yahoo restates every earlier bar when a Split or a dividend happens (raw closes by Splits, adjusted closes by both). So when a job's new bars bring a Split not stored yet or any dividend, it doesn't store them: it re-fetches the Instrument's whole stored range in one request and replaces the stored bars and Splits **in one transaction**. If the fetch or the write fails, the previous series stays exactly as it was (never half-restated), and the job's retry (or the next night) finds the same event and restates. A re-fetch that doesn't reach back to the earliest stored bar is refused rather than losing history: the job fails and shows in `/v1/status`. Dividend payers restate a few times a year; each is one Yahoo request per Instrument.
 - **FX Rates** follow the same gap logic (finished sessions only, safe to repeat, retries, outcome in `/v1/status`). A currency is never Stale.
 
-**Trigger a run by hand** (e.g. after downtime over 01:00 UTC), from the worker's container (or a checkout with the venv and `DATABASE_URL`):
+**Trigger a run by hand** (e.g. after downtime over 05:00 UTC), from the worker's container (or a checkout with the venv and `DATABASE_URL`):
 
 ```bash
 docker exec <tickbase-worker container> procrastinate --app=tickbase.queue.app defer tickbase.tasks.nightly_sync

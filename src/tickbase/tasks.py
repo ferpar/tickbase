@@ -162,7 +162,7 @@ async def nightly_sync(timestamp: int | None = None) -> int:
     Instrument and one `sync_currency` job per tracked currency (see
     `tickbase.nightly`). Returns the number queued.
 
-    Periodic at 01:00 UTC, Tuesday to Saturday; also deferrable by hand
+    Periodic at 05:00 UTC, Tuesday to Saturday; also deferrable by hand
     (README, Operations). Running it again queues no duplicates: the
     per-Symbol (and per-currency) queueing lock turns away those still
     waiting in the queue.
