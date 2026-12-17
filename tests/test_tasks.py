@@ -9,8 +9,8 @@ def test_worker_knows_the_periodic_tasks():
     assert periodic == {
         "tickbase.tasks.retry_stalled_jobs": "*/10 * * * *",
         "tickbase.tasks.prune_finished_jobs": "30 3 * * *",
-        # 01:00 UTC, Tuesday to Saturday.
-        "tickbase.tasks.nightly_sync": "0 1 * * 2-6",
+        # 05:00 UTC, Tuesday to Saturday.
+        "tickbase.tasks.nightly_sync": "0 5 * * 2-6",
     }
     assert queue_app.tasks["tickbase.tasks.nightly_sync"].queueing_lock == "nightly_sync"
 
