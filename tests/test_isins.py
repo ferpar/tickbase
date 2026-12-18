@@ -219,7 +219,7 @@ def test_a_facts_refresh_keeps_the_found_isin(web, database, yahoo):
 
 
 def test_the_gap_report_lists_every_instrument_missing_an_isin_or_a_tradingview_code(web, database):
-    store("SAN.PA", "SAP.DE")  # both found: no gap
+    store("SAN.PA", "SAP.DE", "RYA.IR")  # both found: no gap
     store("AAPL", exchange="NMS")  # code derived, no ISIN
     store("^VIX", instrument_type="index")  # neither
     store("SAN.MC")  # code derived, no official file for BME

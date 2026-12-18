@@ -26,6 +26,7 @@ SUFFIX_PREFIXES = {
     "PA": "EURONEXT",
     "BR": "EURONEXT",
     "LS": "EURONEXT",
+    "IR": "EURONEXT",  # Euronext Dublin
     "MI": "MIL",
     "L": "LSE",
     "SW": "SIX",
