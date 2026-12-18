@@ -46,6 +46,11 @@ class InstrumentFacts:
     instrument_type: str | None
     listing_country: str | None
     price_hint: int | None
+    # Yahoo's exchange code (NMS, NYQ, PCX, MCE, ...): what the TradingView
+    # Code of a US listing is derived from (`tickbase.tradingview`).
+    exchange: str | None
+    # Yahoo's long business summary; usually empty for indices.
+    description: str | None
 
 
 @dataclass(frozen=True)
@@ -123,7 +128,16 @@ def fetch_facts(symbol: str) -> InstrumentFacts | None:
         instrument_type=instrument_type(info.get("quoteType")),
         listing_country=listing_country(info.get("market")),
         price_hint=int(price_hint) if price_hint is not None else None,
+        exchange=_text(info.get("exchange")),
+        description=_text(info.get("longBusinessSummary")),
     )
+
+
+def _text(value: object) -> str | None:
+    """A non-blank string from `.info`, stripped, else None."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value.strip()
 
 
 def _float(value: object) -> float | None:

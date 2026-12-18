@@ -84,7 +84,9 @@ class FakeYahoo:
     with no bars raises YFPricesMissingError and an unknown Symbol
     YFTzMissingError (the code under test passes raise_errors=True).
 
-    Facts come from `infos`; search returns `search_quotes`.
+    Facts come from `infos` (yfinance's `.info`: `exchange` is Yahoo's
+    exchange code, `longBusinessSummary` the description); search returns
+    `search_quotes`.
     """
 
     def __init__(self, prices: dict[str, float], currencies: dict[str, str]):
@@ -112,11 +114,15 @@ class FakeYahoo:
         self.last_traded: dict[str, date] = {}
         self.infos: dict[str, dict] = {
             "SAN.MC": {"quoteType": "EQUITY", "shortName": "Banco Santander", "currency": "EUR",
-                       "market": "es_market", "priceHint": 3},
+                       "market": "es_market", "priceHint": 3, "exchange": "MCE",
+                       "longBusinessSummary": "Banco Santander, S.A. is a bank."},
             "AAPL": {"quoteType": "EQUITY", "shortName": "Apple Inc.", "currency": "USD",
-                     "market": "us_market", "priceHint": 2},
+                     "market": "us_market", "priceHint": 2, "exchange": "NMS",
+                     "longBusinessSummary": "Apple Inc. designs smartphones."},
+            # Yahoo has no business summary for an index.
             "^GSPC": {"quoteType": "INDEX", "shortName": "S&P 500", "currency": "USD",
-                      "market": "us_market", "priceHint": 2},
+                      "market": "us_market", "priceHint": 2, "exchange": "SNP"},
+            # A listing the TradingView tables don't cover (no exchange code).
             "NEWCO": {"quoteType": "EQUITY", "longName": "NewCo plc", "currency": "GBp",
                       "market": "gb_market", "priceHint": 2},
             "EURUSD=X": {"quoteType": "CURRENCY", "shortName": "EUR/USD", "currency": "USD"},

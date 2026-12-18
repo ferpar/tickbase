@@ -2,7 +2,8 @@
 on the `tickbase` branch; `alembic/env.py` autogenerates against `metadata`.
 
 - `instruments`: Instrument facts, one row per Symbol Tickbase has looked up
-  (tracked or not: facts lookups store what they find).
+  (tracked or not: facts lookups store what they find), and the operator's
+  Overrides of some of them.
 - `daily_bars`: one row per finished session, keyed by (Symbol, date), so
   every write is an idempotent upsert (ADR 0001).
 - `splits`: Split events, stored from every bar fetch, keyed by (Symbol, date).
@@ -37,6 +38,18 @@ instruments = sa.Table(
     sa.Column("listing_country", sa.String(2)),
     # Decimals Yahoo uses to display prices.
     sa.Column("price_hint", sa.Integer),
+    # Yahoo's exchange code (NMS, NYQ, PCX, MCE, ...). The TradingView Code is
+    # derived from it and the Symbol when served (`tickbase.tradingview`).
+    sa.Column("exchange", sa.String(16)),
+    # Yahoo's long business summary.
+    sa.Column("description", sa.Text),
+    # Overrides, set by an operator (`python -m tickbase.facts override`):
+    # each wins over the derived or fetched value when served. A facts lookup
+    # never writes them, so they survive refreshes. The ISIN has no other
+    # source yet.
+    sa.Column("isin_override", sa.String(12)),
+    sa.Column("tradingview_code_override", sa.String(64)),
+    sa.Column("description_override", sa.Text),
     sa.Column(
         "facts_updated_at",
         sa.DateTime(timezone=True),

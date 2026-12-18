@@ -9,6 +9,12 @@ _Avoid_: ticker, asset
 **Symbol**:
 The identifier of an Instrument (e.g. `SAN.MC`, `^GSPC`), and its identity across Tickbase and every app. A rename is a rare manual operation.
 
+**TradingView Code**:
+An Instrument's identifier on TradingView, `EXCHANGE:SYMBOL` (e.g. `BME:SAN`, `NYSE:BRK.B`). Derived from the Symbol and Yahoo's exchange code, never fetched from TradingView.
+
+**Override**:
+An operator's value for one of an Instrument's facts (ISIN, TradingView Code, description). It wins over the derived or fetched value and survives refreshes.
+
 **Daily Bar**:
 One *finished* session's prices for an Instrument: open, high, low, raw close, adjusted close, volume.
 _Avoid_: candle, row
