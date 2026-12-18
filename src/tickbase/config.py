@@ -21,6 +21,10 @@ class Settings(BaseSettings):
     # docker-compose.dev.yml turns it on.
     docs_enabled: bool = False
 
+    # OPENFIGI_API_KEY: OpenFIGI api key for the ISIN backfill's cross-check (optional: without
+    # one it runs within the free limits, just slower). See tickbase.openfigi.
+    openfigi_api_key: str | None = None
+
     @property
     def sqlalchemy_url(self) -> str:
         return to_sqlalchemy_url(self.database_url)

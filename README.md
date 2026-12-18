@@ -177,7 +177,7 @@ Instrument facts, for any Symbol (tracked or not). Stored facts are served from 
 }
 ```
 
-`type` is `stock`, `etf`, `index`, `mutualfund`, `currency`, `cryptocurrency`, `future`, ... `listing_country` is the venue's country, not the company's. `exchange` is Yahoo's exchange code (`NMS`, `NYQ`, `PCX`, `MCE`, ...). `tradingview_code` (`EXCHANGE:SYMBOL`) is derived from the Symbol and the exchange (`src/tickbase/tradingview.py`); `null` when not covered. `description` is Yahoo's long business summary (usually `null` for indices). `isin` is `null` unless an operator set it. An [Override](#instrument-facts-overrides-and-refresh) wins over any of the last three. `error` is `not_found` or `fetch_failed` (retrying may help).
+`type` is `stock`, `etf`, `index`, `mutualfund`, `currency`, `cryptocurrency`, `future`, ... `listing_country` is the venue's country, not the company's. `exchange` is Yahoo's exchange code (`NMS`, `NYQ`, `PCX`, `MCE`, ...). `tradingview_code` (`EXCHANGE:SYMBOL`) is derived from the Symbol and the exchange (`src/tickbase/tradingview.py`); `null` when not covered. `description` is Yahoo's long business summary (usually `null` for indices). `isin` comes from the official listing files (Euronext, Xetra), cross-checked, or from an operator; `null` otherwise. An [Override](#instrument-facts-overrides-isins-and-refresh) wins over any of the last three. `error` is `not_found` or `fetch_failed` (retrying may help).
 
 ### `GET /v1/instruments/search?q=&type=&limit=`
 
@@ -258,7 +258,7 @@ python -m tickbase.auth asistrader
 
 It prints the key (give it to the App, e.g. as AsisTrader's market-data key setting) and the `asistrader:<digest>` entry for `APP_KEYS`. To rotate a key, add a second entry under a new name (e.g. `asistrader-2`), switch the App over, then remove the old one. A malformed `APP_KEYS` (for instance a plain key instead of its digest) stops the api at startup; an empty one rejects every request.
 
-## Instrument facts: Overrides and refresh
+## Instrument facts: Overrides, ISINs and refresh
 
 Some facts can't be derived or fetched reliably, and Tickbase never asks TradingView for them (its terms forbid automated queries; ADR 0002). An operator fills them in by hand. Run these from a checkout with the venv, or inside the api or worker container:
 
@@ -268,10 +268,15 @@ python -m tickbase.facts override SAN.MC --isin ES0113900J37
 python -m tickbase.facts clear SAN.MC --isin      # remove one Override (no flag: all three)
 python -m tickbase.facts refresh                  # look up every stored Instrument's facts again
 python -m tickbase.facts refresh AAPL SAN.MC      # ...or just these
+python -m tickbase.facts isins                    # fill ISINs from the official listing files, then the gap report
+python -m tickbase.facts isins --dry-run          # check everything, store nothing
+python -m tickbase.facts gaps                     # the gap report alone
 ```
 
 - **`override`** sets the ISIN (`--isin`, check digit verified), the TradingView Code (`--tv`, `EXCHANGE:SYMBOL`) and the description (`--description`) of one Instrument. An Override wins over the derived or fetched value and survives refreshes. A Symbol not stored yet is looked up first. Benchmark descriptions are written this way.
 - **`refresh`** looks facts up again on Yahoo, one Instrument at a time (`--pause`, default 0.5 s), keeping what is stored when a lookup fails (it then exits 1). Run it once after deploying tickbase#16, so Instruments stored before it get their exchange and description.
+- **`isins`** fills ISINs on demand (never in the Nightly Run; ADR 0002). It downloads Euronext's stocks and ETF lists (Paris, Amsterdam, Brussels, Lisbon, Milan with ETFplus, Oslo, Dublin) and Xetra's "All tradable instruments" CSV, and matches each stored Instrument by exact Symbol and venue (`SAN` on Euronext Paris is `SAN.PA`; a Xetra `Mnemonic` is the Symbol before `.DE`). An ISIN is stored only if its check digit holds and OpenFIGI, given the ISIN and the venue's exchange code, returns the same ticker. Anything else is reported, not stored. Instruments with an ISIN Override are skipped. A second run asks OpenFIGI nothing for ISINs already stored. Without a key, OpenFIGI's free limit is 25 requests a minute of 10 ISINs each (about 250 ISINs a minute); a key raises that: `docker exec -e OPENFIGI_API_KEY=... <api container> python -m tickbase.facts isins`. It exits 1 if a file couldn't be read or a cross-check couldn't be made; run it again later. BME, LSE and SIX listings aren't covered (they publish no easy file), and neither are US listings (CUSIPs are licensed).
+- **`gaps`** (also printed at the end of `isins`) lists each Instrument missing an ISIN or a TradingView Code, with its override command: fill in the empty `''` values and paste it. Left empty, the command refuses the value and stores nothing.
 
 ## Deploying on Coolify
 

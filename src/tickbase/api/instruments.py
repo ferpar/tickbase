@@ -76,7 +76,7 @@ class InstrumentOut(BaseModel):
     tradingview_code: str | None
     # Yahoo's long business summary, or an override; usually null for indices.
     description: str | None
-    # Only from an override for now.
+    # From the official listing files (cross-checked) or an override.
     isin: str | None
 
 

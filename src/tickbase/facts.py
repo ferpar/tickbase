@@ -1,8 +1,10 @@
-"""Operator commands for Instrument facts (tickbase#16).
+"""Operator commands for Instrument facts (tickbase#16, #17).
 
     python -m tickbase.facts override SYMBOL [--isin ISIN] [--tv CODE] [--description TEXT]
     python -m tickbase.facts clear SYMBOL [--isin] [--tv] [--description]
     python -m tickbase.facts refresh [SYMBOL ...] [--pause SECONDS]
+    python -m tickbase.facts isins [--dry-run]
+    python -m tickbase.facts gaps
 
 - `override` sets an Instrument's Overrides: each wins over the derived or
   fetched value in `GET /v1/instruments` and survives refreshes. A Symbol not
@@ -13,6 +15,12 @@
   Symbols) up again, one at a time, pausing between lookups: the backfill
   that brings Instruments stored before a new fact appeared up to date. A
   failed lookup keeps what is stored. Exits 1 if any lookup failed.
+- `isins` fills ISINs from the official listing files, each checked (check
+  digit, OpenFIGI) before it is stored, and ends with the gap report
+  (`tickbase.isins`). `--dry-run` checks everything and stores nothing.
+  Exits 1 if a file couldn't be read or a cross-check couldn't be made.
+- `gaps` prints the gap report alone: each Instrument missing an ISIN or a
+  TradingView Code, with the `override` command to fill it.
 
 Never contacts TradingView (ADR 0002).
 """
@@ -25,7 +33,7 @@ import time
 from collections import Counter
 from collections.abc import Sequence
 
-from tickbase import db, instruments
+from tickbase import db, instruments, isins
 from tickbase.instruments import OVERRIDE_FIELDS, FactsError, Instrument, OverrideField
 from tickbase.symbols import normalize_symbols
 
@@ -54,7 +62,7 @@ def _description(value: str) -> str:
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="python -m tickbase.facts", description="Instrument facts: Overrides and refresh.")
+    parser = argparse.ArgumentParser(prog="python -m tickbase.facts", description="Instrument facts: Overrides, refresh, ISINs and gaps.")
     sub = parser.add_subparsers(dest="command", required=True)
 
     override = sub.add_parser("override", help="Set Overrides for one Instrument")
@@ -74,6 +82,11 @@ def _parser() -> argparse.ArgumentParser:
     refresh.add_argument(
         "--pause", type=float, default=DEFAULT_PAUSE_SECONDS, help="Seconds between lookups (default %(default)s)"
     )
+
+    fill = sub.add_parser("isins", help="Fill ISINs from the official listing files, then report the gaps")
+    fill.add_argument("--dry-run", action="store_true", help="Check everything, store nothing")
+
+    sub.add_parser("gaps", help="Instruments missing an ISIN or a TradingView Code, with override commands")
     return parser
 
 
@@ -134,11 +147,36 @@ def _refresh(symbols: list[str], pause: float) -> int:
     return 1 if failed else 0
 
 
+def _isins(dry_run: bool) -> int:
+    with isins.http_client() as client:
+        report = isins.backfill(client, isins.openfigi_client(client), dry_run=dry_run)
+    for source, error in report.source_errors.items():
+        print(f"{source}: couldn't be read ({error})")
+    counts = Counter(r.outcome for r in report.results)
+    for result in report.results:
+        if result.outcome not in ("unchanged", "overridden"):
+            print(isins.describe(result))
+    print(
+        f"{len(report.results)} Instruments on covered venues: "
+        + ", ".join(f"{n} {outcome}" for outcome, n in sorted(counts.items()))
+        + (" (dry run: nothing stored)" if dry_run else "")
+    )
+    reasons = {r.symbol: isins.describe(r).split(": ", 1)[1] for r in report.results if r.outcome not in isins.SETTLED}
+    print()
+    print("\n".join(isins.format_gaps(isins.gaps(), reasons)))
+    return 1 if report.failed else 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
     if args.command == "refresh":
         return _refresh(normalize_symbols(args.symbols), args.pause)
+    if args.command == "isins":
+        return _isins(args.dry_run)
+    if args.command == "gaps":
+        print("\n".join(isins.format_gaps(isins.gaps())))
+        return 0
 
     symbol = _symbol(args.symbol)
     if not symbol:
