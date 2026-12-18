@@ -191,6 +191,42 @@ class FakeWeb:
     def figi_requests(self) -> list[list[dict]]:
         return [json.loads(r.content) for r in self.requests if r.url.host == "api.openfigi.com"]
 
+    @staticmethod
+    def _tv_hit(symbol, source_id, country, currency, type_, isin=None):
+        # TradingView wraps the matched substring in <em>; highlight the whole
+        # ticker, as the live endpoint does for an exact-prefix match.
+        return {
+            "symbol": f"<em>{symbol}</em>",
+            "exchange": source_id,
+            "source_id": source_id,
+            "prefix": source_id if source_id == "EURONEXT" else None,
+            "type": type_,
+            "country": country,
+            "currency_code": currency,
+            "isin": isin,
+            "description": f"<em>{symbol}</em> desc",
+        }
+
+    # A tiny TradingView symbol-search corpus keyed by the search `text`.
+    # Each hit mirrors the shape of the live `symbol_search/v3/` answer.
+    tv: dict[str, list[dict]] = field(default_factory=lambda: {
+        "SAN": [
+            FakeWeb._tv_hit("SAN", "BME", "ES", "EUR", "stock", "ES0113900J37"),
+            FakeWeb._tv_hit("SAN", "EURONEXT", "FR", "EUR", "stock", "FR0000120578"),
+            FakeWeb._tv_hit("SAN", "NYSE", "US", "USD", "dr", "US05964H1059"),
+        ],
+        "AAPL": [FakeWeb._tv_hit("AAPL", "NASDAQ", "US", "USD", "stock", "US0378331005")],
+        "BRKB": [  # BRK-B, after the Yahoo suffix/hyphen is stripped for the search
+            FakeWeb._tv_hit("BRK.B", "NYSE", "US", "USD", "stock", "US05964H1059"),
+        ],
+        "ASML": [
+            FakeWeb._tv_hit("ASML", "EURONEXT", "NL", "EUR", "stock", "NL0010273215"),
+            FakeWeb._tv_hit("ASML", "NASDAQ", "US", "USD", "stock", "US0214411001"),
+        ],
+        "SANT": [],  # nothing
+    })
+    tv_statuses: list[int] = field(default_factory=list)
+
     def _file(self, name: str) -> httpx.Response:
         body = self.files.get(name)
         if body is None:
@@ -234,6 +270,17 @@ class FakeWeb:
                 else:
                     answers.append({"warning": "No identifier found."})
             return httpx.Response(200, json=answers)
+        if host == "symbol-search.tradingview.com" and path == "/symbol_search/v3/":
+            assert request.headers.get("origin") == "https://www.tradingview.com", "TV search needs an Origin header"
+            if self.tv_statuses:
+                status = self.tv_statuses.pop(0)
+                return httpx.Response(status, text="rate limited")
+            text = request.url.params.get("text", "")
+            exchange = request.url.params.get("exchange") or ""
+            hits = list(self.tv.get(text, []))
+            if exchange:
+                hits = [h for h in hits if h.get("source_id") == exchange]
+            return httpx.Response(200, json={"symbols_remaining": 0, "symbols": hits})
         return httpx.Response(404)
 
     def client(self) -> httpx.Client:

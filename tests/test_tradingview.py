@@ -103,12 +103,13 @@ def test_anything_not_covered_stays_empty(symbol, exchange):
     assert tradingview_code(symbol, exchange) is None
 
 
-def test_nothing_contacts_tradingview():
-    """ADR 0002: TradingView's terms forbid automated queries, so no code
-    names a TradingView host."""
+def test_only_tradingview_search_contacts_tradingview():
+    """ADR 0002 as amended: the operator directed that TradingView's symbol
+    search be used, so exactly one module — `tradingview_search.py`, the
+    sanctioned provider — may name a TradingView host. Nothing else may."""
     offenders = [
         str(path.relative_to(SRC))
         for path in SRC.rglob("*.py")
         if "tradingview.com" in path.read_text().lower()
     ]
-    assert offenders == []
+    assert offenders == ["tickbase/tradingview_search.py"]

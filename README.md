@@ -260,7 +260,14 @@ It prints the key (give it to the App, e.g. as AsisTrader's market-data key sett
 
 ## Instrument facts: Overrides, ISINs and refresh
 
-Some facts can't be derived or fetched reliably, and Tickbase never asks TradingView for them (its terms forbid automated queries; ADR 0002). An operator fills them in by hand. Run these from a checkout with the venv, or inside the api or worker container:
+The TradingView Code and the ISIN come from TradingView's symbol search
+(ADR 0002, as amended: the operator directed that Tickbase use it — the same
+answer a browser visiting tradingview.com would give; the operator carries
+the terms question). A nightly run resolves each Tracked security's Code and
+ISIN from it; the official listing files (and ESMA FIRDS for `.MC`) and the
+derivation tables remain as the fallback for anything TradingView has no
+confident match for. An operator can still override any value by hand. Run
+these from a checkout with the venv, or inside the api or worker container:
 
 ```bash
 python -m tickbase.facts override ^GSPC --tv SP:SPX --description "The 500 largest US companies."
@@ -270,6 +277,8 @@ python -m tickbase.facts refresh                  # look up every stored Instrum
 python -m tickbase.facts refresh AAPL SAN.MC      # ...or just these
 python -m tickbase.facts isins                    # fill ISINs from the official listing files, then the gap report
 python -m tickbase.facts isins --dry-run          # check everything, store nothing
+python -m tickbase.facts tv                       # resolve TradingView Codes and ISINs from TradingView's search
+python -m tickbase.facts tv AAPL SAN.MC --dry-run # ...or just these; check everything, store nothing
 python -m tickbase.facts gaps                     # the gap report alone
 ```
 
@@ -279,6 +288,7 @@ python -m tickbase.facts gaps                     # the gap report alone
 - **Spanish listings (`.MC`)** get their ISINs from **ESMA FIRDS** in the same `isins` run, since BME's website terms forbid reusing its data (ADR 0002, amended). Tickbase downloads the latest weekly equities file (`FULINS_E`, about 12 MB) and keeps the shares admitted on BME's venues. FIRDS has no tickers, so OpenFIGI maps each ISIN on BME's exchange code (`SM`) to its ticker, which must be the Symbol's, and FIRDS's company name must agree with the stored one (case, accents, punctuation and legal forms ignored). A name that disagrees or two ISINs for one ticker are reported, not stored. A first run maps every FIRDS ISIN not already stored (about 130: some 40 s without an OpenFIGI key).
 
 **Source credit (ESMA FIRDS).** ISINs of Spanish listings are reproduced from ESMA's Financial Instruments Reference Data System (FIRDS), © European Securities and Markets Authority, https://registers.esma.europa.eu, as its legal notice requires. They are transformed: matched to Yahoo Symbols through OpenFIGI and a name check. FIRDS is available free of charge from ESMA.
+- **`tv`** resolves each Symbol's TradingView Code and ISIN from TradingView's symbol search (`symbol_search/v3`) and stores them. Served precedence is **manual Override → TradingView-fetched → derived / official**, so a wrong TradingView hit self-corrects on the next run and an operator's override still wins. Indices and currency pairs are skipped (an index's Code is the hand-kept table's). `nightly_identifiers` (05:30 UTC, Tuesday–Saturday, a half-hour after the bar/FX run) does this for every Tracked security each night; this command backfills any Symbols given (every stored security without any). It exits 1 if a search call failed; run it again later.
 - **`gaps`** (also printed at the end of `isins`) lists each Instrument missing an ISIN or a TradingView Code, with its override command: fill in the empty `''` values and paste it. Left empty, the command refuses the value and stores nothing.
 
 ## Deploying on Coolify

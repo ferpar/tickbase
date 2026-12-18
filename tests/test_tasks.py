@@ -1,4 +1,4 @@
-from tickbase.queue import app as queue_app
+from tickbase.queue import DEFAULT_RETRY, app as queue_app
 
 
 def test_worker_knows_the_periodic_tasks():
@@ -11,8 +11,12 @@ def test_worker_knows_the_periodic_tasks():
         "tickbase.tasks.prune_finished_jobs": "30 3 * * *",
         # 05:00 UTC, Tuesday to Saturday.
         "tickbase.tasks.nightly_sync": "0 5 * * 2-6",
+        # 05:30 UTC, Tuesday to Saturday: a half-hour after the bar/FX run.
+        "tickbase.tasks.nightly_identifiers": "30 5 * * 2-6",
     }
     assert queue_app.tasks["tickbase.tasks.nightly_sync"].queueing_lock == "nightly_sync"
+    assert queue_app.tasks["tickbase.tasks.nightly_identifiers"].queueing_lock == "nightly_identifiers"
+    assert queue_app.tasks["tickbase.tasks.sync_identifiers"].retry_strategy is DEFAULT_RETRY
 
 
 def test_sync_instrument_retries_with_backoff():
@@ -21,7 +25,6 @@ def test_sync_instrument_retries_with_backoff():
 
     queue_app.perform_import_paths()
     assert queue_app.tasks["tickbase.tasks.sync_instrument"].retry_strategy is DEFAULT_RETRY
-
 
 async def test_retry_stalled_jobs_requeues_jobs_of_dead_workers(queue_connector):
     from tickbase import tasks
