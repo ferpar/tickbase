@@ -15,8 +15,9 @@
   Symbols) up again, one at a time, pausing between lookups: the backfill
   that brings Instruments stored before a new fact appeared up to date. A
   failed lookup keeps what is stored. Exits 1 if any lookup failed.
-- `isins` fills ISINs from the official listing files, each checked (check
-  digit, OpenFIGI) before it is stored, and ends with the gap report
+- `isins` fills ISINs from the official listing files and, for Spanish
+  listings, ESMA FIRDS, each checked (check digit, OpenFIGI, names) before it
+  is stored, and ends with the gap report
   (`tickbase.isins`). `--dry-run` checks everything and stores nothing.
   Exits 1 if a file couldn't be read or a cross-check couldn't be made.
 - `gaps` prints the gap report alone: each Instrument missing an ISIN or a
