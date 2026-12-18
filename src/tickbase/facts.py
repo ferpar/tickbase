@@ -4,6 +4,7 @@
     python -m tickbase.facts clear SYMBOL [--isin] [--tv] [--description]
     python -m tickbase.facts refresh [SYMBOL ...] [--pause SECONDS]
     python -m tickbase.facts isins [--dry-run]
+    python -m tickbase.facts tv [SYMBOL ...] [--dry-run]
     python -m tickbase.facts gaps
 
 - `override` sets an Instrument's Overrides: each wins over the derived or
@@ -20,10 +21,17 @@
   is stored, and ends with the gap report
   (`tickbase.isins`). `--dry-run` checks everything and stores nothing.
   Exits 1 if a file couldn't be read or a cross-check couldn't be made.
+- `tv` resolves each Symbol's TradingView Code and ISIN from TradingView's
+  symbol search and stores them, overriding the derived Code and the official
+  ISIN when served (a manual Override still wins). The nightly identifier run
+  (`tickbase.tasks.nightly_identifiers`) does this for Tracked securities; this
+  command backfills the Symbols given (every stored security without any).
+  `--dry-run` resolves everything and stores nothing. Exits 1 if a call failed.
 - `gaps` prints the gap report alone: each Instrument missing an ISIN or a
   TradingView Code, with the `override` command to fill it.
 
-Never contacts TradingView (ADR 0002).
+`isins` never contacts TradingView (ADR 0002). `tv` does, per the operator's
+direction (ADR 0002 as amended): the search is the same answer a browser gives.
 """
 
 from __future__ import annotations
@@ -34,7 +42,7 @@ import time
 from collections import Counter
 from collections.abc import Sequence
 
-from tickbase import db, instruments, isins
+from tickbase import db, identifiers, instruments, isins
 from tickbase.instruments import OVERRIDE_FIELDS, FactsError, Instrument, OverrideField
 from tickbase.symbols import normalize_symbols
 
@@ -86,6 +94,10 @@ def _parser() -> argparse.ArgumentParser:
 
     fill = sub.add_parser("isins", help="Fill ISINs from the official listing files, then report the gaps")
     fill.add_argument("--dry-run", action="store_true", help="Check everything, store nothing")
+
+    tv = sub.add_parser("tv", help="Resolve TradingView Codes and ISINs from TradingView's symbol search")
+    tv.add_argument("symbols", nargs="*", help="Symbols (every stored security without any)")
+    tv.add_argument("--dry-run", action="store_true", help="Resolve everything, store nothing")
 
     sub.add_parser("gaps", help="Instruments missing an ISIN or a TradingView Code, with override commands")
     return parser
@@ -168,6 +180,22 @@ def _isins(dry_run: bool) -> int:
     return 1 if report.failed else 0
 
 
+def _tv(symbols: list[str], dry_run: bool) -> int:
+    report = identifiers.backfill(symbols or None, dry_run=dry_run)
+    for result in report.results:
+        if result.outcome != "unchanged":
+            print(identifiers.describe(result))
+    counts = Counter(r.outcome for r in report.results)
+    print(
+        f"{len(report.results)} securities: "
+        + ", ".join(f"{n} {outcome}" for outcome, n in sorted(counts.items()))
+        + (" (dry run: nothing stored)" if dry_run else "")
+    )
+    print()
+    print("\n".join(isins.format_gaps(isins.gaps())))
+    return 1 if report.failed else 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
@@ -175,6 +203,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _refresh(normalize_symbols(args.symbols), args.pause)
     if args.command == "isins":
         return _isins(args.dry_run)
+    if args.command == "tv":
+        return _tv(normalize_symbols(args.symbols), args.dry_run)
     if args.command == "gaps":
         print("\n".join(isins.format_gaps(isins.gaps())))
         return 0

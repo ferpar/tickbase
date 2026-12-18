@@ -8,13 +8,15 @@ Quotes, facts are available for any Symbol, ADR 0004); a Symbol Yahoo doesn't
 know is reported, not stored. `refresh_facts` looks a Symbol up again
 (`python -m tickbase.facts refresh`).
 
-The TradingView Code isn't fetched: it is derived from the Symbol and the
-stored exchange code when served (`tickbase.tradingview`), so a change to its
-tables applies at once. An operator's Overrides (ISIN, TradingView Code,
-description) win over the derived or fetched value, and a lookup never
-touches them, so they survive refreshes. The ISIN comes from the official
-listing files (`tickbase.isins`, ADR 0002) or an Override; a lookup never
-touches it either.
+The TradingView Code is derived from the Symbol and the stored exchange code
+when served (`tickbase.tradingview`), unless TradingView's symbol search has
+filled `tv_code` (`tickbase.tradingview_search`, nightly or on demand); the
+search's value wins over the derived one. An operator's Overrides (ISIN,
+TradingView Code, description) win over the derived or fetched value, and a
+lookup never touches them, so they survive refreshes. The ISIN is the
+official one (`isin` column, from the listing files or FIRDS, ADR 0002)
+unless TradingView's search filled `tv_isin` (which wins over the official
+one) or it is overridden; a lookup never touches the official ISIN either.
 """
 
 from __future__ import annotations
@@ -70,10 +72,19 @@ class Instrument:
     facts: InstrumentFacts
     overrides: Overrides = Overrides()
     official_isin: str | None = None
+    # From TradingView's symbol search (`tickbase.tradingview_search`); each
+    # wins over the derived Code / the official ISIN, but a manual Override
+    # still wins (ADR 0002 as amended).
+    tv_code: str | None = None
+    tv_isin: str | None = None
 
     @property
     def tradingview_code(self) -> str | None:
-        return self.overrides.tradingview_code or tradingview_code(self.facts.symbol, self.facts.exchange)
+        return (
+            self.overrides.tradingview_code
+            or self.tv_code
+            or tradingview_code(self.facts.symbol, self.facts.exchange)
+        )
 
     @property
     def description(self) -> str | None:
@@ -81,7 +92,7 @@ class Instrument:
 
     @property
     def isin(self) -> str | None:
-        return self.overrides.isin or self.official_isin
+        return self.overrides.isin or self.tv_isin or self.official_isin
 
 
 # --- override values --------------------------------------------------------
@@ -158,6 +169,22 @@ def store_official_isins(conn: Connection, isins: dict[str, str]) -> None:
         conn.execute(sa.update(instruments).where(instruments.c.symbol == symbol).values(isin=isin))
 
 
+def store_tv_identifiers(conn: Connection, symbol: str, tv_code: str | None, tv_isin: str | None) -> bool:
+    """Store the TradingView Code and ISIN found by TradingView's search, and
+    stamp `tv_updated_at`. `None` keeps the column (a search that found no ISIN
+    must not clear a value an earlier run stored). False if the Instrument
+    isn't stored. Not committed."""
+    values: dict[str, object] = {"tv_updated_at": sa.func.now()}
+    if tv_code is not None:
+        values["tv_code"] = tv_code
+    if tv_isin is not None:
+        values["tv_isin"] = tv_isin
+    result = conn.execute(
+        sa.update(instruments).where(instruments.c.symbol == symbol).values(values)
+    )
+    return result.rowcount == 1
+
+
 def stored_instruments(conn: Connection, symbols: list[str]) -> dict[str, Instrument]:
     rows = conn.execute(sa.select(instruments).where(instruments.c.symbol.in_(symbols)))
     return {
@@ -178,6 +205,8 @@ def stored_instruments(conn: Connection, symbols: list[str]) -> dict[str, Instru
                 description=row.description_override,
             ),
             official_isin=row.isin,
+            tv_code=row.tv_code,
+            tv_isin=row.tv_isin,
         )
         for row in rows
     }

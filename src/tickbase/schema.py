@@ -47,6 +47,14 @@ instruments = sa.Table(
     # (`python -m tickbase.facts isins`, ADR 0002). A facts lookup never
     # writes it.
     sa.Column("isin", sa.String(12)),
+    # From TradingView's symbol search (`tickbase.tradingview_search`), filled
+    # by the nightly identifier run (`tickbase.tasks.nightly_identifiers`) or
+    # `python -m tickbase.facts tv`. Each wins over the derived Code / the
+    # official ISIN when served, but a manual Override still wins (ADR 0002 as
+    # amended). A facts lookup never writes them.
+    sa.Column("tv_code", sa.String(64)),
+    sa.Column("tv_isin", sa.String(12)),
+    sa.Column("tv_updated_at", sa.DateTime(timezone=True)),
     # Overrides, set by an operator (`python -m tickbase.facts override`):
     # each wins over the derived or fetched value when served. A facts lookup
     # never writes them, so they survive refreshes.

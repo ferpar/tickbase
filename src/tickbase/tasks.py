@@ -17,7 +17,7 @@ from procrastinate import JobContext
 from procrastinate.exceptions import AlreadyEnqueued
 from procrastinate.jobs import Job
 
-from tickbase import finished_bars, fx, nightly, sync, tracking
+from tickbase import finished_bars, fx, identifiers, nightly, sync, tracking
 from tickbase.queue import DEFAULT_RETRY, app
 
 logger = logging.getLogger(__name__)
@@ -183,6 +183,63 @@ async def nightly_sync(timestamp: int | None = None) -> int:
         plan.run_id, len(queued), len(queued_currencies), already_queued, plan.stale_skipped,
     )
     return len(queued) + len(queued_currencies)
+
+
+# --- identifiers (TradingView Code + ISIN) ----------------------------------
+
+
+# 05:30 UTC, Tuesday to Saturday: a half-hour after the Nightly Run, so a
+# Symbol first loaded by tonight's bar sync has its facts stored before its
+# identifier job runs.
+IDENTIFIERS_CRON = "30 5 * * 2-6"
+
+
+def identifier_queueing_lock_for(symbol: str) -> str:
+    return f"identifiers:{symbol}"
+
+
+async def queue_identifier_sync(symbol: str) -> bool:
+    """Queue `sync_identifiers` for a Symbol, unless one is already waiting.
+    Returns whether it was queued."""
+    try:
+        await sync_identifiers.configure(queueing_lock=identifier_queueing_lock_for(symbol)).defer_async(symbol=symbol)
+    except AlreadyEnqueued:
+        return False
+    return True
+
+
+@app.task(retry=DEFAULT_RETRY, pass_context=True)
+async def sync_identifiers(context: JobContext, symbol: str) -> str:
+    """Resolve a Tracked security's TradingView Code and ISIN from TradingView's
+    symbol search and store them (overriding the derived Code and the official
+    ISIN when served; a manual Override still wins). Queued by the nightly
+    identifier run and `python -m tickbase.facts tv`.
+
+    Safe to repeat: it overwrites with what TradingView says now, so a wrong
+    value self-corrects on the next run. A failed call raises `ProviderError`,
+    so the job retries (the stalled-job task and the next nightly run are the
+    final safety nets)."""
+    result = await asyncio.to_thread(identifiers.resolve_and_store, symbol)
+    return result.outcome
+
+
+@app.periodic(cron=IDENTIFIERS_CRON)
+@app.task(queueing_lock="nightly_identifiers")
+async def nightly_identifiers(timestamp: int | None = None) -> int:
+    """The nightly identifier run: queue one `sync_identifiers` job per Tracked
+    security the Nightly Run would sync (Stale ones only about weekly), so each
+    gets its TradingView Code and ISIN refreshed from TradingView's search.
+
+    The per-Symbol queueing lock turns away a Symbol already waiting (queued by
+    `tv` or an earlier run). Symbols whose Code and ISIN are both overridden,
+    and non-securities (indices, currencies), are skipped."""
+    due = await asyncio.to_thread(identifiers.due_symbols, finished_bars.today())
+    queued: list[str] = []
+    for symbol in due:
+        if await queue_identifier_sync(symbol):
+            queued.append(symbol)
+    logger.info("Identifier run: queued %d securities", len(queued))
+    return len(queued)
 
 
 # --- track ------------------------------------------------------------------

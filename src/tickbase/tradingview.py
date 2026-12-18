@@ -72,18 +72,33 @@ INDEX_CODES = {
 }
 
 
+def tradingview_prefix(symbol: str, exchange: str | None) -> str | None:
+    """The TradingView exchange prefix (source id) for `symbol` (upper-cased,
+    as Tickbase stores it): the part before the `:` in its TradingView Code, or
+    None when the tables don't cover it. Used as the `exchange` hint that
+    narrows a TradingView symbol search to the right venue."""
+    if symbol.startswith("^"):
+        code = INDEX_CODES.get(symbol)
+        return code.split(":", 1)[0] if code else None
+    if "=" in symbol:  # currency pairs (`EURUSD=X`), futures (`ES=F`)
+        return None
+    base, dot, suffix = symbol.rpartition(".")
+    if dot:
+        return SUFFIX_PREFIXES.get(suffix)
+    return US_EXCHANGE_PREFIXES.get(exchange or "")
+
+
 def tradingview_code(symbol: str, exchange: str | None) -> str | None:
     """The TradingView Code derived for `symbol` (upper-cased, as Tickbase
     stores it), or None when the tables don't cover it."""
+    prefix = tradingview_prefix(symbol, exchange)
     if symbol.startswith("^"):
         return INDEX_CODES.get(symbol)
     if "=" in symbol:  # currency pairs (`EURUSD=X`), futures (`ES=F`)
         return None
     base, dot, suffix = symbol.rpartition(".")
-    if dot:
-        prefix = SUFFIX_PREFIXES.get(suffix)
-    else:
-        base, prefix = symbol, US_EXCHANGE_PREFIXES.get(exchange or "")
+    if not dot:
+        base = symbol
     if prefix is None or not base:
         return None
     if "-" in base:
