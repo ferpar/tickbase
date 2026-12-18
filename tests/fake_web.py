@@ -1,11 +1,14 @@
-"""Stubbed downloads for the ISIN backfill (tickbase#17): the official listing
-files (Euronext stocks and ETFs, Xetra's page and its CSV) and OpenFIGI's
-mapping api, behind an `httpx.MockTransport`. Excerpts of the real files,
-with their preambles, quoting and byte-order mark."""
+"""Stubbed downloads for the ISIN backfill (tickbase#17, #21): the official
+listing files (Euronext stocks and ETFs, Xetra's page and its CSV), ESMA
+FIRDS (its file index and the weekly equities files) and OpenFIGI's mapping
+api, behind an `httpx.MockTransport`. Excerpts of the real files, with their
+preambles, quoting, byte-order mark and XML namespaces."""
 
 from __future__ import annotations
 
+import io
 import json
+import zipfile
 from dataclasses import dataclass, field
 
 import httpx
@@ -69,6 +72,75 @@ XETRA_CSV = (
 )
 
 
+# --- ESMA FIRDS -----------------------------------------------------------------
+
+FIRDS_DATE = "20261212"
+
+# Real records from FULINS_E_20261212 (verbatim, one per line), split over two
+# parts as ESMA does. Banco Santander also trades on Xetra (XETB): not a BME
+# venue, so not read.
+FIRDS_RECORDS_1 = [
+    "<RefData><FinInstrmGnlAttrbts><Id>ES0113900J37</Id><FullNm>Banco Santander S.A. ACCIONES NOM. EO 0,50</FullNm><ShrtNm>SAN/AC 0.50</ShrtNm><ClssfctnTp>ESVUFR</ClssfctnTp><NtnlCcy>EUR</NtnlCcy><CmmdtyDerivInd>false</CmmdtyDerivInd></FinInstrmGnlAttrbts><Issr>5493006QMFDDMYWIAM13</Issr><TradgVnRltdAttrbts><Id>XETB</Id><IssrReq>false</IssrReq><FrstTradDt>1998-10-12T05:00:00Z</FrstTradDt></TradgVnRltdAttrbts><TechAttrbts><RlvntCmptntAuthrty>ES</RlvntCmptntAuthrty><PblctnPrd><FrDt>2023-02-07</FrDt></PblctnPrd><RlvntTradgVn>XMAD</RlvntTradgVn></TechAttrbts></RefData>",
+    "<RefData><FinInstrmGnlAttrbts><Id>ES0113900J37</Id><FullNm>BANCO SANTANDER S.A.</FullNm><ShrtNm>SAN/AC 0.50</ShrtNm><ClssfctnTp>ESVUFR</ClssfctnTp><NtnlCcy>EUR</NtnlCcy><CmmdtyDerivInd>false</CmmdtyDerivInd></FinInstrmGnlAttrbts><Issr>5493006QMFDDMYWIAM13</Issr><TradgVnRltdAttrbts><Id>XMAD</Id><IssrReq>true</IssrReq><AdmssnApprvlDtByIssr>1999-06-14T00:00:00Z</AdmssnApprvlDtByIssr><ReqForAdmssnDt>2001-10-31T00:00:00Z</ReqForAdmssnDt><FrstTradDt>1999-06-14T00:00:00Z</FrstTradDt></TradgVnRltdAttrbts><TechAttrbts><RlvntCmptntAuthrty>ES</RlvntCmptntAuthrty><PblctnPrd><FrDt>2025-06-12</FrDt></PblctnPrd><RlvntTradgVn>XMAD</RlvntTradgVn></TechAttrbts></RefData>",
+    "<RefData><FinInstrmGnlAttrbts><Id>ES0113211835</Id><FullNm>BANCO BILBAO VIZCAYA ARGENTARIA, S.A.</FullNm><ShrtNm>BBVA/AC 0.49</ShrtNm><ClssfctnTp>ESVUFR</ClssfctnTp><NtnlCcy>EUR</NtnlCcy><CmmdtyDerivInd>false</CmmdtyDerivInd></FinInstrmGnlAttrbts><Issr>K8MS7FD7N5Z2WQ51AZ71</Issr><TradgVnRltdAttrbts><Id>XMAD</Id><IssrReq>true</IssrReq><AdmssnApprvlDtByIssr>1998-07-13T00:00:00Z</AdmssnApprvlDtByIssr><ReqForAdmssnDt>2007-09-10T00:00:00Z</ReqForAdmssnDt><FrstTradDt>1998-07-13T00:00:00Z</FrstTradDt></TradgVnRltdAttrbts><TechAttrbts><RlvntCmptntAuthrty>ES</RlvntCmptntAuthrty><PblctnPrd><FrDt>2025-06-12</FrDt></PblctnPrd><RlvntTradgVn>XMAD</RlvntTradgVn></TechAttrbts></RefData>",
+    "<RefData><FinInstrmGnlAttrbts><Id>ES0148396007</Id><FullNm>INDUSTRIA DE DISE\u00d1O TEXTIL S.A. INDITEX-</FullNm><ShrtNm>ITX/AC 0.03</ShrtNm><ClssfctnTp>ESVUFB</ClssfctnTp><NtnlCcy>EUR</NtnlCcy><CmmdtyDerivInd>false</CmmdtyDerivInd></FinInstrmGnlAttrbts><Issr>549300TTCXZOGZM2EY83</Issr><TradgVnRltdAttrbts><Id>XMAD</Id><IssrReq>true</IssrReq><AdmssnApprvlDtByIssr>2014-07-28T00:00:00Z</AdmssnApprvlDtByIssr><ReqForAdmssnDt>2001-05-22T00:00:00Z</ReqForAdmssnDt><FrstTradDt>2014-07-28T00:00:00Z</FrstTradDt></TradgVnRltdAttrbts><TechAttrbts><RlvntCmptntAuthrty>ES</RlvntCmptntAuthrty><PblctnPrd><FrDt>2025-06-12</FrDt></PblctnPrd><RlvntTradgVn>XMAD</RlvntTradgVn></TechAttrbts></RefData>",
+    "<RefData><FinInstrmGnlAttrbts><Id>NL00150001S5</Id><FullNm>Kingfish Zeeland B.V.</FullNm><ShrtNm>KINGFISH ZEELAN/SH VTG FPD</ShrtNm><ClssfctnTp>ECVUFB</ClssfctnTp><NtnlCcy>EUR</NtnlCcy><CmmdtyDerivInd>false</CmmdtyDerivInd></FinInstrmGnlAttrbts><Issr>9845004WD3997B9F1061</Issr><TradgVnRltdAttrbts><Id>STUB</Id><IssrReq>false</IssrReq><FrstTradDt>2021-06-03T07:30:00Z</FrstTradDt><TermntnDt>9999-12-31T22:00:00Z</TermntnDt></TradgVnRltdAttrbts><TechAttrbts><RlvntCmptntAuthrty>NO</RlvntCmptntAuthrty><PblctnPrd><FrDt>2025-11-18</FrDt></PblctnPrd><RlvntTradgVn>MERK</RlvntTradgVn></TechAttrbts></RefData>",
+]
+FIRDS_RECORDS_2 = [
+    "<RefData><FinInstrmGnlAttrbts><Id>ES0144580Y14</Id><FullNm>ACCIONES IBERDROLA</FullNm><ShrtNm>IBE/AC 0.75</ShrtNm><ClssfctnTp>ESVUFB</ClssfctnTp><NtnlCcy>EUR</NtnlCcy><CmmdtyDerivInd>false</CmmdtyDerivInd></FinInstrmGnlAttrbts><Issr>5QK37QC7NWOJ8D7WVQ45</Issr><TradgVnRltdAttrbts><Id>XMAD</Id><IssrReq>true</IssrReq><AdmssnApprvlDtByIssr>2007-10-08T00:00:00Z</AdmssnApprvlDtByIssr><ReqForAdmssnDt>1995-10-30T00:00:00Z</ReqForAdmssnDt><FrstTradDt>2007-10-08T00:00:00Z</FrstTradDt></TradgVnRltdAttrbts><TechAttrbts><RlvntCmptntAuthrty>ES</RlvntCmptntAuthrty><PblctnPrd><FrDt>2025-06-12</FrDt></PblctnPrd><RlvntTradgVn>XMAD</RlvntTradgVn></TechAttrbts></RefData>",
+    "<RefData><FinInstrmGnlAttrbts><Id>ES0178430E18</Id><FullNm>TELEFONICA,S.A.</FullNm><ShrtNm>TEF/AC 1.00</ShrtNm><ClssfctnTp>ESVUFB</ClssfctnTp><NtnlCcy>EUR</NtnlCcy><CmmdtyDerivInd>false</CmmdtyDerivInd></FinInstrmGnlAttrbts><Issr>549300EEJH4FEPDBBR25</Issr><TradgVnRltdAttrbts><Id>XMAD</Id><IssrReq>true</IssrReq><AdmssnApprvlDtByIssr>1999-07-26T00:00:00Z</AdmssnApprvlDtByIssr><ReqForAdmssnDt>1995-10-30T00:00:00Z</ReqForAdmssnDt><FrstTradDt>1999-07-26T00:00:00Z</FrstTradDt></TradgVnRltdAttrbts><TechAttrbts><RlvntCmptntAuthrty>ES</RlvntCmptntAuthrty><PblctnPrd><FrDt>2025-06-12</FrDt></PblctnPrd><RlvntTradgVn>XMAD</RlvntTradgVn></TechAttrbts></RefData>",
+    "<RefData><FinInstrmGnlAttrbts><Id>ES0171996095</Id><FullNm>GRIFOLS S.A. CLASE B</FullNm><ShrtNm>GRF/ACSVT B</ShrtNm><ClssfctnTp>EPNRPB</ClssfctnTp><NtnlCcy>EUR</NtnlCcy><CmmdtyDerivInd>false</CmmdtyDerivInd></FinInstrmGnlAttrbts><Issr>959800HSSNXWRKBK4N60</Issr><TradgVnRltdAttrbts><Id>XMAD</Id><IssrReq>true</IssrReq><AdmssnApprvlDtByIssr>2016-01-04T00:00:00Z</AdmssnApprvlDtByIssr><ReqForAdmssnDt>2011-06-01T00:00:00Z</ReqForAdmssnDt><FrstTradDt>2016-01-04T00:00:00Z</FrstTradDt></TradgVnRltdAttrbts><TechAttrbts><RlvntCmptntAuthrty>ES</RlvntCmptntAuthrty><PblctnPrd><FrDt>2025-06-12</FrDt></PblctnPrd><RlvntTradgVn>XMAD</RlvntTradgVn></TechAttrbts></RefData>",
+    # Made up: a share whose trading on XMAD ended (TermntnDt before today).
+    "<RefData><FinInstrmGnlAttrbts><Id>ES0105066007</Id><FullNm>CELLNEX TELECOM, S.A.</FullNm><ShrtNm>CLNX/AC 0.25</ShrtNm><ClssfctnTp>ESVUFB</ClssfctnTp><NtnlCcy>EUR</NtnlCcy><CmmdtyDerivInd>false</CmmdtyDerivInd></FinInstrmGnlAttrbts><Issr>5493008T4YG3AQUI7P67</Issr><TradgVnRltdAttrbts><Id>XMAD</Id><IssrReq>true</IssrReq><FrstTradDt>2015-05-07T00:00:00Z</FrstTradDt><TermntnDt>2026-01-30T16:30:00Z</TermntnDt></TradgVnRltdAttrbts><TechAttrbts><RlvntCmptntAuthrty>ES</RlvntCmptntAuthrty><PblctnPrd><FrDt>2025-06-12</FrDt></PblctnPrd><RlvntTradgVn>XMAD</RlvntTradgVn></TechAttrbts></RefData>",
+]
+
+
+def firds_xml(name: str, records: list[str]) -> str:
+    """A FULINS file around `records`, with the real file's envelope."""
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<BizData xsi:schemaLocation="urn:iso:std:iso:20022:tech:xsd:head.003.001.01 head.003.001.01.xsd" '
+        'xmlns="urn:iso:std:iso:20022:tech:xsd:head.003.001.01" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'
+        '<Hdr><AppHdr xmlns="urn:iso:std:iso:20022:tech:xsd:head.001.001.01"><Fr><OrgId><Id><OrgId><Othr><Id>EU</Id>'
+        f'</Othr></OrgId></Id></OrgId></Fr><BizMsgIdr>{name}</BizMsgIdr><MsgDefIdr>auth.017.001.02</MsgDefIdr></AppHdr></Hdr>'
+        '<Pyld><Document xmlns="urn:iso:std:iso:20022:tech:xsd:auth.017.001.02">'
+        '<FinInstrmRptgRefDataRpt><RptHdr><RptgNtty><NtlCmptntAuthrty>EU</NtlCmptntAuthrty></RptgNtty>'
+        '<RptgPrd><Dt>2026-12-12</Dt></RptgPrd></RptHdr>'
+        + "".join(records)
+        + "</FinInstrmRptgRefDataRpt></Document></Pyld></BizData>"
+    )
+
+
+def firds_zip(name: str, xml: str) -> bytes:
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr(f"{name}.xml", xml)
+    return out.getvalue()
+
+
+def firds_index(date: str = FIRDS_DATE, parts: int = 2, older: bool = True) -> str:
+    """The FIRDS file index's answer (Solr JSON) for the equities files,
+    newest first: this week's parts, then last week's."""
+    docs = []
+    weeks = [(date, f"{date[:4]}-{date[4:6]}-{date[6:]}T00:00:00Z")]
+    if older:
+        weeks.append(("20261205", "2026-12-05T00:00:00Z"))
+    for day, published in weeks:
+        for n in range(1, parts + 1):
+            name = f"FULINS_E_{day}_{n:02d}of{parts:02d}.zip"
+            docs.append({"file_name": name, "file_type": "FULINS", "publication_date": published,
+                         "download_link": f"https://firds.esma.europa.eu/firds/{name}"})
+    return json.dumps({"responseHeader": {"status": 0}, "response": {"numFound": len(docs), "start": 0, "docs": docs}})
+
+
+def firds_files() -> dict[str, bytes]:
+    out = {}
+    for n, records in ((1, FIRDS_RECORDS_1), (2, FIRDS_RECORDS_2)):
+        name = f"FULINS_E_{FIRDS_DATE}_{n:02d}of02"
+        out[f"{name}.zip"] = firds_zip(name, firds_xml(name, records))
+    return out
+
+
 @dataclass
 class FakeWeb:
     """The stubbed internet. `files` maps a source to its body (None: that
@@ -77,11 +149,13 @@ class FakeWeb:
     one in `figi_job_errors` an error. `figi_statuses` are answered (in order)
     before the real answers, e.g. [429] for one rate-limited request."""
 
-    files: dict[str, str | None] = field(default_factory=lambda: {
+    files: dict[str, str | bytes | None] = field(default_factory=lambda: {
         "euronext_stocks": EURONEXT_STOCKS,
         "euronext_etfs": EURONEXT_ETFS,
         "xetra_page": XETRA_PAGE,
         "xetra_csv": XETRA_CSV,
+        "firds_index": firds_index(),
+        **firds_files(),
     })
     figi: dict[tuple[str, str], list[str]] = field(default_factory=lambda: {
         ("FR0000120578", "FP"): ["SAN"],
@@ -100,6 +174,14 @@ class FakeWeb:
         ("LU1681043599", "FP"): ["CW8"],
         ("DE0007164600", "GR"): ["SAP"],
         ("IE00B4L5Y983", "GR"): ["EUNL"],
+        # FIRDS ISINs on BME, as OpenFIGI maps them on SM.
+        ("ES0113900J37", "SM"): ["SAN"],
+        ("ES0113211835", "SM"): ["BBVA"],
+        ("ES0148396007", "SM"): ["ITX"],
+        ("ES0144580Y14", "SM"): ["IBE"],
+        ("ES0178430E18", "SM"): ["TEF"],
+        ("ES0171996095", "SM"): ["GRF/P"],
+        ("ES0105066007", "SM"): ["CLNX"],
     })
     figi_job_errors: set[tuple[str, str]] = field(default_factory=set)
     figi_statuses: list[int] = field(default_factory=list)
@@ -113,6 +195,8 @@ class FakeWeb:
         body = self.files.get(name)
         if body is None:
             return httpx.Response(503, text="unavailable")
+        if isinstance(body, bytes):
+            return httpx.Response(200, content=body, headers={"content-type": "application/zip"})
         return httpx.Response(200, content=body.encode("utf-8"), headers={"content-type": "text/csv;charset=UTF-8"})
 
     def handle(self, request: httpx.Request) -> httpx.Response:
@@ -130,6 +214,10 @@ class FakeWeb:
                 return self._file("xetra_csv")
             if path.endswith("/instruments/instruments"):
                 return self._file("xetra_page")
+        if host == "registers.esma.europa.eu" and path == "/solr/esma_registers_firds_files/select":
+            return self._file("firds_index")
+        if host == "firds.esma.europa.eu" and path.startswith("/firds/"):
+            return self._file(path.removeprefix("/firds/"))
         if host == "api.openfigi.com" and path == "/v3/mapping":
             if self.figi_statuses:
                 status = self.figi_statuses.pop(0)
