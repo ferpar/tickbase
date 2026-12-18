@@ -121,3 +121,43 @@ def test_resolve_finds_a_us_adr_when_the_home_venue_hint_is_wrong(web):
     code, isin = resolve(web, "SAN", "US", "USD", "stock", "BME")
     assert code == "NYSE:SAN"
     assert isin == "US05964H1059"
+
+
+def test_resolve_picks_the_primary_us_venue_without_an_exchange_hint(web):
+    # Mirror the prod AAPL case: Yahoo's exchange code is null, so no hint; the
+    # open search returns the ticker under several US venues (NASDAQ, BOATS,
+    # PYTH, a BMV futures line…). The primary venue (NASDAQ) must win the tie,
+    # not a synthetic feed or a derivatives line.
+    web.tv["AAPL"] = [
+        FakeWeb._tv_hit("AAPL", "NASDAQ", "US", "USD", "stock", "US0378331005"),
+        FakeWeb._tv_hit("AAPL", "TSX", "CA", "CAD", "dr", "CA03785Y1007"),
+        FakeWeb._tv_hit("AAPL", "PYTH", "US", "USD", "stock", None),
+        FakeWeb._tv_hit("AAPL", "BOATS", "US", "USD", "stock", "US0378331005"),
+        FakeWeb._tv_hit("AAPL", "BMV", "MX", "MXN", "futures", None),
+    ]
+    code, isin = resolve(web, "AAPL", "US", "USD", "stock", None)
+    assert code == "NASDAQ:AAPL"
+    assert isin == "US0378331005"
+
+
+def test_resolve_still_refuses_an_ambiguity_the_venue_rank_cant_break(web):
+    # Two same-country venues, neither in the primary list and neither
+    # secondary, so both sit at the same rank: the venue tiebreaker can't
+    # separate them, and resolve refuses to guess.
+    web.tv["TIE"] = [
+        FakeWeb._tv_hit("TIE", "VENUEA", "US", "USD", "stock", "US0000000001"),
+        FakeWeb._tv_hit("TIE", "VENUEB", "US", "USD", "stock", "US0000000002"),
+    ]
+    assert resolve(web, "TIE", "US", "USD", "stock", None) is None
+
+
+def test_venue_rank_deprefers_synthetic_feeds_over_a_real_listing(web):
+    # A real LSE listing and a PYTH (synthetic) feed both GB/GBX: the LSE one
+    # must win even though both match country and currency.
+    web.tv["SHEL"] = [
+        FakeWeb._tv_hit("SHEL", "LSE", "GB", "GBX", "stock", "GB00BP6MXD84"),
+        FakeWeb._tv_hit("SHEL", "PYTH", "GB", "GBX", "stock", None),
+    ]
+    code, isin = resolve(web, "SHEL.L", "GB", "GBp", "stock", "LSE")
+    assert code == "LSE:SHEL"
+    assert isin == "GB00BP6MXD84"

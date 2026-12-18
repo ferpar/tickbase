@@ -132,6 +132,47 @@ _TICKBASE_TO_TV_TYPE = {
 }
 
 
+# Primary TradingView source_ids per country, most-preferred first. A listing
+# often appears under several venues (a US stock under NASDAQ, BOATS, PYTH,
+# BMV…); without the Yahoo exchange code to hint at the right one, the primary
+# venue is the one a person would pick. Lower index = higher preference.
+_PRIMARY_VENUES: dict[str, list[str]] = {
+    "US": ["NASDAQ", "NYSE", "AMEX", "CBOE", "IEX", "ARCA"],
+    "CA": ["TSX", "TSXV", "CSE", "NEO"],
+    "GB": ["LSE", "LSEAIM", "AQUIS"],
+    "DE": ["XETR", "GER", "EOTX"],
+    "FR": ["EURONEXT", "EPA"],
+    "NL": ["EURONEXT", "ENA"],
+    "ES": ["BME", "BMEG"],
+    "CH": ["SIX", "SWB"],
+    "JP": ["TSE", "TSEJ", "OJK"],
+    "AU": ["ASX"],
+    "HK": ["HKEX", "HKG"],
+    "KR": ["KRX", "KOREA"],
+}
+
+# Venues that are never the primary listing: derivatives, DR wrappers, synthetic
+# feeds, or aggregates. De-prefer them even on a tie, so a real listing wins.
+_SECONDARY_VENUES = frozenset(
+    {"PYTH", "BOATS", "GREY", "OTC", "BMV", "TVC", "MONEY", "FOREX", "CRYPTO"}
+)
+
+
+def _venue_rank(country: str | None, source_id: str) -> int:
+    """Lower is preferred. A listed venue for `country` beats an unlisted one;
+    a primary venue for that country beats a secondary one; anything not known
+    sits in the middle."""
+    if source_id in _SECONDARY_VENUES:
+        return 3
+    primaries = _PRIMARY_VENUES.get(country or "")
+    if primaries:
+        if source_id in primaries:
+            return primaries.index(source_id)
+        if country in _PRIMARY_VENUES:
+            return 2  # an unrecognised venue in a known country, not primary
+    return 2
+
+
 def _type_matches(tv_type: str | None, tickbase_type: str | None) -> bool:
     if not tv_type or not tickbase_type:
         return False
@@ -181,18 +222,22 @@ def resolve(
     want_cur = _norm_currency(currency)
     want_type = instrument_type
 
-    def score(h: TVHit) -> tuple[int, int, int]:
-        # Highest first: currency, then the exchange hint, then the type.
+    def score(h: TVHit) -> tuple[int, int, int, int]:
+        # Highest first: currency, then the exchange hint, then the type, then
+        # venue preference (the tiebreaker for same-country/same-currency hits
+        # when the Yahoo exchange code is missing).
         return (
             1 if (want_cur and _norm_currency(h.currency) == want_cur) else 0,
             1 if (exchange_hint and h.source_id == exchange_hint) else 0,
             1 if _type_matches(h.type, want_type) else 0,
+            -_venue_rank(h.country, h.source_id),
         )
 
     best = max(cands, key=score)
     top = [h for h in cands if score(h) == score(best)]
     if len(top) > 1:
-        # Ambiguous: don't guess. Leave the stored (derived/official) value.
+        # Still ambiguous after the venue tiebreaker: don't guess. Leave the
+        # stored (derived/official) value.
         return None
     hit = best
     # Require at least the currency or the hint to agree: a country-only
