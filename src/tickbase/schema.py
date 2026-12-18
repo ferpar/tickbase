@@ -43,10 +43,13 @@ instruments = sa.Table(
     sa.Column("exchange", sa.String(16)),
     # Yahoo's long business summary.
     sa.Column("description", sa.Text),
+    # From the official listing files, cross-checked through OpenFIGI
+    # (`python -m tickbase.facts isins`, ADR 0002). A facts lookup never
+    # writes it.
+    sa.Column("isin", sa.String(12)),
     # Overrides, set by an operator (`python -m tickbase.facts override`):
     # each wins over the derived or fetched value when served. A facts lookup
-    # never writes them, so they survive refreshes. The ISIN has no other
-    # source yet.
+    # never writes them, so they survive refreshes.
     sa.Column("isin_override", sa.String(12)),
     sa.Column("tradingview_code_override", sa.String(64)),
     sa.Column("description_override", sa.Text),

@@ -12,8 +12,9 @@ The TradingView Code isn't fetched: it is derived from the Symbol and the
 stored exchange code when served (`tickbase.tradingview`), so a change to its
 tables applies at once. An operator's Overrides (ISIN, TradingView Code,
 description) win over the derived or fetched value, and a lookup never
-touches them, so they survive refreshes. The ISIN comes only from an
-Override for now (ADR 0002).
+touches them, so they survive refreshes. The ISIN comes from the official
+listing files (`tickbase.isins`, ADR 0002) or an Override; a lookup never
+touches it either.
 """
 
 from __future__ import annotations
@@ -62,11 +63,13 @@ _OVERRIDE_COLUMNS = {field: f"{field}_override" for field in OVERRIDE_FIELDS}
 
 @dataclass(frozen=True)
 class Instrument:
-    """What Tickbase serves for an Instrument: its fetched facts, and the
-    facts derived from them or overridden."""
+    """What Tickbase serves for an Instrument: its fetched facts, the ISIN
+    found in the official listing files, and the facts derived from them or
+    overridden."""
 
     facts: InstrumentFacts
     overrides: Overrides = Overrides()
+    official_isin: str | None = None
 
     @property
     def tradingview_code(self) -> str | None:
@@ -78,7 +81,7 @@ class Instrument:
 
     @property
     def isin(self) -> str | None:
-        return self.overrides.isin
+        return self.overrides.isin or self.official_isin
 
 
 # --- override values --------------------------------------------------------
@@ -148,6 +151,13 @@ def stored_symbols(conn: Connection) -> list[str]:
     return list(conn.execute(sa.select(instruments.c.symbol).order_by(instruments.c.symbol)).scalars())
 
 
+def store_official_isins(conn: Connection, isins: dict[str, str]) -> None:
+    """Store ISINs found in the official listing files, by Symbol. Not
+    committed."""
+    for symbol, isin in isins.items():
+        conn.execute(sa.update(instruments).where(instruments.c.symbol == symbol).values(isin=isin))
+
+
 def stored_instruments(conn: Connection, symbols: list[str]) -> dict[str, Instrument]:
     rows = conn.execute(sa.select(instruments).where(instruments.c.symbol.in_(symbols)))
     return {
@@ -167,6 +177,7 @@ def stored_instruments(conn: Connection, symbols: list[str]) -> dict[str, Instru
                 tradingview_code=row.tradingview_code_override,
                 description=row.description_override,
             ),
+            official_isin=row.isin,
         )
         for row in rows
     }
