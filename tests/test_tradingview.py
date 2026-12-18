@@ -20,6 +20,7 @@ SRC = Path(__file__).resolve().parent.parent / "src"
         ("MC.PA", "EURONEXT:MC"),
         ("ABI.BR", "EURONEXT:ABI"),
         ("EDP.LS", "EURONEXT:EDP"),
+        ("RYA.IR", "EURONEXT:RYA"),
         ("ENI.MI", "MIL:ENI"),
         ("HSBA.L", "LSE:HSBA"),
         ("NESN.SW", "SIX:NESN"),
