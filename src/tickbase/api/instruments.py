@@ -69,6 +69,15 @@ class InstrumentOut(BaseModel):
     type: str | None
     listing_country: str | None
     price_hint: int | None
+    # Yahoo's exchange code (NMS, NYQ, PCX, MCE, ...).
+    exchange: str | None
+    # `EXCHANGE:SYMBOL` (e.g. BME:SAN), derived or overridden; null when
+    # neither covers the Instrument.
+    tradingview_code: str | None
+    # Yahoo's long business summary, or an override; usually null for indices.
+    description: str | None
+    # Only from an override for now.
+    isin: str | None
 
 
 class InstrumentErrorOut(BaseModel):
@@ -99,16 +108,20 @@ def get_instruments(
         )
     out: dict[str, InstrumentOut] = {}
     errors: dict[str, InstrumentErrorOut] = {}
-    for symbol, facts in instruments.get_facts(wanted).items():
-        if isinstance(facts, instruments.FactsError):
-            errors[symbol] = InstrumentErrorOut(error=facts.code)
+    for symbol, found in instruments.get_facts(wanted).items():
+        if isinstance(found, instruments.FactsError):
+            errors[symbol] = InstrumentErrorOut(error=found.code)
         else:
             out[symbol] = InstrumentOut(
-                name=facts.name,
-                currency=facts.currency,
-                type=facts.instrument_type,
-                listing_country=facts.listing_country,
-                price_hint=facts.price_hint,
+                name=found.facts.name,
+                currency=found.facts.currency,
+                type=found.facts.instrument_type,
+                listing_country=found.facts.listing_country,
+                price_hint=found.facts.price_hint,
+                exchange=found.facts.exchange,
+                tradingview_code=found.tradingview_code,
+                description=found.description,
+                isin=found.isin,
             )
     return InstrumentsResponse(instruments=out, errors=errors)
 

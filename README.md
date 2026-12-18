@@ -170,13 +170,14 @@ Instrument facts, for any Symbol (tracked or not). Stored facts are served from 
 ```json
 {
   "instruments": {
-    "SAN.MC": {"name": "BANCO SANTANDER S.A.", "currency": "EUR", "type": "stock", "listing_country": "ES", "price_hint": 2}
+    "SAN.MC": {"name": "BANCO SANTANDER S.A.", "currency": "EUR", "type": "stock", "listing_country": "ES", "price_hint": 2,
+               "exchange": "MCE", "tradingview_code": "BME:SAN", "description": "Banco Santander, S.A. provides ...", "isin": null}
   },
   "errors": {"NOPE": {"error": "not_found"}}
 }
 ```
 
-`type` is `stock`, `etf`, `index`, `mutualfund`, `currency`, `cryptocurrency`, `future`, ... `listing_country` is the venue's country, not the company's. `error` is `not_found` or `fetch_failed` (retrying may help).
+`type` is `stock`, `etf`, `index`, `mutualfund`, `currency`, `cryptocurrency`, `future`, ... `listing_country` is the venue's country, not the company's. `exchange` is Yahoo's exchange code (`NMS`, `NYQ`, `PCX`, `MCE`, ...). `tradingview_code` (`EXCHANGE:SYMBOL`) is derived from the Symbol and the exchange (`src/tickbase/tradingview.py`); `null` when not covered. `description` is Yahoo's long business summary (usually `null` for indices). `isin` is `null` unless an operator set it. An [Override](#instrument-facts-overrides-and-refresh) wins over any of the last three. `error` is `not_found` or `fetch_failed` (retrying may help).
 
 ### `GET /v1/instruments/search?q=&type=&limit=`
 
@@ -256,6 +257,21 @@ python -m tickbase.auth asistrader
 ```
 
 It prints the key (give it to the App, e.g. as AsisTrader's market-data key setting) and the `asistrader:<digest>` entry for `APP_KEYS`. To rotate a key, add a second entry under a new name (e.g. `asistrader-2`), switch the App over, then remove the old one. A malformed `APP_KEYS` (for instance a plain key instead of its digest) stops the api at startup; an empty one rejects every request.
+
+## Instrument facts: Overrides and refresh
+
+Some facts can't be derived or fetched reliably, and Tickbase never asks TradingView for them (its terms forbid automated queries; ADR 0002). An operator fills them in by hand. Run these from a checkout with the venv, or inside the api or worker container:
+
+```bash
+python -m tickbase.facts override ^GSPC --tv SP:SPX --description "The 500 largest US companies."
+python -m tickbase.facts override SAN.MC --isin ES0113900J37
+python -m tickbase.facts clear SAN.MC --isin      # remove one Override (no flag: all three)
+python -m tickbase.facts refresh                  # look up every stored Instrument's facts again
+python -m tickbase.facts refresh AAPL SAN.MC      # ...or just these
+```
+
+- **`override`** sets the ISIN (`--isin`, check digit verified), the TradingView Code (`--tv`, `EXCHANGE:SYMBOL`) and the description (`--description`) of one Instrument. An Override wins over the derived or fetched value and survives refreshes. A Symbol not stored yet is looked up first. Benchmark descriptions are written this way.
+- **`refresh`** looks facts up again on Yahoo, one Instrument at a time (`--pause`, default 0.5 s), keeping what is stored when a lookup fails (it then exits 1). Run it once after deploying tickbase#16, so Instruments stored before it get their exchange and description.
 
 ## Deploying on Coolify
 

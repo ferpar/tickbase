@@ -110,10 +110,20 @@ def test_facts_of_a_stock_and_an_index(yahoo):
         instrument_type="stock",
         listing_country="ES",
         price_hint=3,
+        exchange="MCE",
+        description="Banco Santander, S.A. is a bank.",
     )
     gspc = provider.fetch_facts("^GSPC")
     assert gspc.instrument_type == "index"
     assert gspc.listing_country == "US"
+    assert gspc.exchange == "SNP"
+    assert gspc.description is None
+
+
+def test_facts_blank_exchange_and_description_are_none(yahoo):
+    yahoo.infos["AAPL"].update(exchange="", longBusinessSummary="  ")
+    facts = provider.fetch_facts("AAPL")
+    assert (facts.exchange, facts.description) == (None, None)
 
 
 def test_facts_name_falls_back_to_long_name_and_currency_keeps_case(yahoo):

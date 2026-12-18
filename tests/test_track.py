@@ -224,9 +224,12 @@ def test_facts_from_storage_or_live(client, yahoo, auth_headers):
     assert response.json() == {
         "instruments": {
             "SAN.MC": {"name": "Banco Santander", "currency": "EUR", "type": "stock",
-                       "listing_country": "ES", "price_hint": 3},
+                       "listing_country": "ES", "price_hint": 3, "exchange": "MCE",
+                       "tradingview_code": "BME:SAN", "description": "Banco Santander, S.A. is a bank.",
+                       "isin": None},
             "^GSPC": {"name": "S&P 500", "currency": "USD", "type": "index",
-                      "listing_country": "US", "price_hint": 2},
+                      "listing_country": "US", "price_hint": 2, "exchange": "SNP",
+                      "tradingview_code": "SP:SPX", "description": None, "isin": None},
         },
         "errors": {"NOPE": {"error": "not_found"}},
     }
