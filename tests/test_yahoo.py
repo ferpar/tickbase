@@ -147,7 +147,15 @@ def test_facts_lookup_failure_raises(yahoo, monkeypatch):
 
 @pytest.mark.parametrize(
     "market, country",
-    [("es_market", "ES"), ("us_market", "US"), ("ccc_market", None), ("es", None), (None, None)],
+    [
+        ("es_market", "ES"),
+        ("us_market", "US"),
+        ("dr_market", "DE"),  # Germany's regional exchanges
+        ("sr_market", "SA"),  # Saudi Arabia
+        ("ccc_market", None),
+        ("es", None),
+        (None, None),
+    ],
 )
 def test_listing_country(market, country):
     assert provider.listing_country(market) == country
