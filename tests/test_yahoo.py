@@ -4,11 +4,11 @@ from datetime import date
 
 import pandas as pd
 import pytest
-from yfinance.exceptions import YFPricesMissingError
+from yfinance.exceptions import YFPricesMissingError, YFRateLimitError, YFTzMissingError
 
 from tests.conftest import LAST_SESSION, TODAY, fake_close
 from tickbase import yahoo as provider
-from tickbase.yahoo import DailyBar, InstrumentFacts, ProviderError, Split
+from tickbase.yahoo import DailyBar, InstrumentFacts, ProviderError, RateLimited, Split
 
 
 def test_bars_are_finished_sessions_only(yahoo):
@@ -188,3 +188,66 @@ def test_search_failure_raises(yahoo):
     yahoo.search_error = ConnectionError("down")
     with pytest.raises(ProviderError):
         provider.search("s&p")
+
+
+# --- throttling ---------------------------------------------------------------
+
+
+def test_throttled_history_is_rate_limited_not_an_empty_range(yahoo):
+    yahoo.rate_limited = True
+    with pytest.raises(RateLimited, match="rate limited"):
+        provider.fetch_history("AAPL", date(2026, 1, 1), date(2026, 2, 1))
+
+
+def test_throttled_facts_are_rate_limited_not_unknown(yahoo):
+    yahoo.rate_limited = True
+    with pytest.raises(RateLimited):
+        provider.fetch_facts("AAPL")
+
+
+def test_throttled_search_is_rate_limited(yahoo):
+    yahoo.rate_limited = True
+    with pytest.raises(RateLimited):
+        provider.search("s&p")
+
+
+def test_a_history_answer_with_status_429_is_rate_limited(yahoo):
+    yahoo.history_error = YFPricesMissingError("AAPL", " (1d)(Yahoo status_code = 429)")
+    with pytest.raises(RateLimited):
+        provider.fetch_history("AAPL", date(2026, 1, 1), date(2026, 2, 1))
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ConnectionError("yahoo down"),
+        YFPricesMissingError("AAPL", " (1d)(Yahoo status_code = 500)"),
+        YFTzMissingError("AAPL"),
+    ],
+)
+def test_other_failures_are_not_rate_limited(yahoo, error):
+    yahoo.history_error = error
+    with pytest.raises(ProviderError) as raised:
+        provider.fetch_history("AAPL", date(2026, 1, 1), date(2026, 2, 1))
+    assert not isinstance(raised.value, RateLimited)
+
+
+class _HTTPError(Exception):
+    def __init__(self, status_code):
+        super().__init__(f"HTTP {status_code}")
+        self.response = type("Response", (), {"status_code": status_code})()
+
+
+@pytest.mark.parametrize(
+    "error, rate_limited",
+    [
+        (YFRateLimitError(), True),
+        (YFPricesMissingError("AAPL", " (1d)(Yahoo status_code = 429)"), True),
+        (_HTTPError(429), True),
+        (_HTTPError(404), False),
+        (YFPricesMissingError("AAPL", " (1d 2020-01-01 -> 2020-12-31)"), False),
+        (ConnectionError("Too many open files"), False),
+    ],
+)
+def test_is_rate_limited(error, rate_limited):
+    assert provider.is_rate_limited(error) is rate_limited

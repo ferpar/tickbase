@@ -1,11 +1,11 @@
 """GET /v1/status: open health for everyone, the Nightly Run's state for Apps
 only. Needs Postgres (`database` fixture) for the Nightly Run's state."""
 
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 
-from tickbase import nightly, sync, tracking
+from tickbase import nightly, sync, throttle, tracking
 
 pytestmark = pytest.mark.usefixtures("database")
 
@@ -72,3 +72,26 @@ def test_before_any_run(client, auth_headers):
     assert client.get("/v1/status", headers=auth_headers).json()["nightly"] == {
         "last_run": None, "failed": {}, "stale": [], "failed_currencies": {},
     }
+
+
+def test_yahoo_backing_off_is_shown_to_apps(client, auth_headers, throttle_clock):
+    assert client.get("/v1/status", headers=auth_headers).json()["yahoo"] == {
+        "backing_off": False, "paused_until": None, "throttles": 0,
+        "first_throttled_at": None, "last_throttled_at": None, "last_error": None,
+    }
+
+    throttle.record_throttle("history fetch failed for AAPL: rate limited by Yahoo")
+    body = client.get("/v1/status", headers=auth_headers).json()
+    assert body["status"] == "ok"  # backing off is not ill health
+    yahoo = body["yahoo"]
+    assert (yahoo["backing_off"], yahoo["throttles"]) == (True, 1)
+    assert yahoo["paused_until"] and yahoo["first_throttled_at"] and yahoo["last_throttled_at"]
+    assert "rate limited" in yahoo["last_error"]
+    # Its error names a Symbol: not shown without a key.
+    assert "yahoo" not in client.get("/v1/status").json()
+
+    # The pause is over: no longer backing off, though the streak isn't reset
+    # until a clean fetch.
+    throttle_clock.advance(timedelta(minutes=5))
+    yahoo = client.get("/v1/status", headers=auth_headers).json()["yahoo"]
+    assert (yahoo["backing_off"], yahoo["throttles"]) == (False, 1)

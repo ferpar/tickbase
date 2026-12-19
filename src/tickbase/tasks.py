@@ -8,16 +8,16 @@ the seed command.
 
 import asyncio
 import logging
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from typing import Literal
 
 from procrastinate import JobContext
 from procrastinate.exceptions import AlreadyEnqueued
 from procrastinate.jobs import Job
 
-from tickbase import finished_bars, fx, identifiers, nightly, sync, tracking
+from tickbase import finished_bars, fx, identifiers, nightly, sync, throttle, tracking
 from tickbase.queue import DEFAULT_RETRY, app
 
 logger = logging.getLogger(__name__)
@@ -61,18 +61,41 @@ def is_last_attempt(job: Job) -> bool:
     return DEFAULT_RETRY.max_attempts is not None and job.attempts >= DEFAULT_RETRY.max_attempts
 
 
+# What a sync job returns when Yahoo is throttling Tickbase and it re-queued
+# itself for the end of the pause (never recorded as a Nightly Run outcome:
+# the re-queued job records its own).
+THROTTLED = "throttled"
+
+Requeue = Callable[[str, int | None, datetime], Awaitable[bool]]
+
+
 async def _run_sync(
-    context: JobContext, load, key: str, run_id: int | None, kind: str
+    context: JobContext, load, key: str, run_id: int | None, kind: str, requeue: Requeue
 ) -> str:
     """Run a blocking loader (`sync.sync_instrument` or `sync.sync_currency`)
     off the event loop, recording a Nightly Run job's outcome, `failed` once
     its retries are spent. The provider not knowing it is acted on only on
-    the last attempt."""
+    the last attempt.
+
+    While Yahoo is throttling Tickbase (`throttle.Throttled`), the job
+    doesn't fail or spend a retry: it re-queues itself (`requeue`, same
+    arguments and queueing lock) for the end of the pause and ends. A retry
+    would count an attempt, and the last attempt untracks a Symbol Yahoo
+    doesn't know, so a throttle must not use them up; the new job starts
+    with all its attempts and, like any job, recomputes its gaps (ADR 0001).
+    """
     last_attempt = is_last_attempt(context.job)
     try:
         outcome = await asyncio.to_thread(
             load, key, lock_timeout_seconds=SYNC_LOCK_TIMEOUT_SECONDS, untrack_unknown=last_attempt
         )
+    except throttle.Throttled as exc:
+        requeued = await requeue(key, run_id, exc.until)
+        logger.info(
+            "%s: Yahoo fetches paused until %s; %s", key, exc.until.isoformat(),
+            "re-queued for then" if requeued else "a job for it is already waiting",
+        )
+        return THROTTLED
     except Exception as exc:
         if run_id is not None and last_attempt:
             await asyncio.to_thread(
@@ -99,8 +122,10 @@ async def sync_instrument(context: JobContext, symbol: str, run_id: int | None =
     Yahoo never untracks a real Symbol. A Nightly Run job records its outcome,
     including `failed` once its retries are spent. Once loaded, its currency
     (tracked from the same `since`) is queued for a load if it needs one.
+    While Yahoo is throttling Tickbase it re-queues itself for the end of the
+    pause instead of failing (`_run_sync`).
     """
-    outcome = await _run_sync(context, sync.sync_instrument, symbol, run_id, nightly.INSTRUMENT)
+    outcome = await _run_sync(context, sync.sync_instrument, symbol, run_id, nightly.INSTRUMENT, queue_sync)
     if outcome == "ready":
         await queue_currency_loads(symbols=[symbol])
     return outcome
@@ -112,7 +137,7 @@ async def sync_currency(context: JobContext, currency: str, run_id: int | None =
     (same gaps, retries and outcomes). Queued by `track`, by a
     `sync_instrument` job for its Instrument's currency, and by the Nightly
     Run, with a per-currency queueing lock."""
-    return await _run_sync(context, sync.sync_currency, currency, run_id, nightly.CURRENCY)
+    return await _run_sync(context, sync.sync_currency, currency, run_id, nightly.CURRENCY, queue_currency_sync)
 
 
 def queueing_lock_for(symbol: str) -> str:
@@ -123,23 +148,25 @@ def currency_queueing_lock_for(currency: str) -> str:
     return f"sync_currency:{currency}"
 
 
-async def queue_sync(symbol: str, run_id: int | None = None) -> bool:
-    """Queue `sync_instrument` for a Symbol, unless one is already waiting.
-    Returns whether it was queued."""
+async def queue_sync(symbol: str, run_id: int | None = None, at: datetime | None = None) -> bool:
+    """Queue `sync_instrument` for a Symbol (to run from `at`, if given),
+    unless one is already waiting. Returns whether it was queued."""
     args = {"symbol": symbol} if run_id is None else {"symbol": symbol, "run_id": run_id}
     try:
-        await sync_instrument.configure(queueing_lock=queueing_lock_for(symbol)).defer_async(**args)
+        await sync_instrument.configure(queueing_lock=queueing_lock_for(symbol), schedule_at=at).defer_async(**args)
     except AlreadyEnqueued:
         return False
     return True
 
 
-async def queue_currency_sync(currency: str, run_id: int | None = None) -> bool:
-    """Queue `sync_currency` for a tracked currency, unless one is already
-    waiting. Returns whether it was queued."""
+async def queue_currency_sync(currency: str, run_id: int | None = None, at: datetime | None = None) -> bool:
+    """Queue `sync_currency` for a tracked currency (to run from `at`, if
+    given), unless one is already waiting. Returns whether it was queued."""
     args = {"currency": currency} if run_id is None else {"currency": currency, "run_id": run_id}
     try:
-        await sync_currency.configure(queueing_lock=currency_queueing_lock_for(currency)).defer_async(**args)
+        await sync_currency.configure(
+            queueing_lock=currency_queueing_lock_for(currency), schedule_at=at
+        ).defer_async(**args)
     except AlreadyEnqueued:
         return False
     return True

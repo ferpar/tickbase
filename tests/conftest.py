@@ -17,7 +17,7 @@ import math
 import os
 import threading
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 # Settings are read once and cached, so configure them before importing tickbase.
@@ -36,9 +36,9 @@ from alembic import command  # noqa: E402
 from alembic.config import Config  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from procrastinate.testing import InMemoryConnector  # noqa: E402
-from yfinance.exceptions import YFPricesMissingError, YFTzMissingError  # noqa: E402
+from yfinance.exceptions import YFPricesMissingError, YFRateLimitError, YFTzMissingError  # noqa: E402
 
-from tickbase import db, finished_bars, quotes, yahoo as yahoo_module  # noqa: E402
+from tickbase import db, finished_bars, quotes, throttle, yahoo as yahoo_module  # noqa: E402
 from tickbase.config import to_sqlalchemy_url  # noqa: E402
 from tickbase.main import app  # noqa: E402
 from tickbase.queue import app as queue_app  # noqa: E402
@@ -87,6 +87,10 @@ class FakeYahoo:
     Facts come from `infos` (yfinance's `.info`: `exchange` is Yahoo's
     exchange code, `longBusinessSummary` the description); search returns
     `search_quotes`.
+
+    `rate_limited` makes every history, facts and search call raise
+    yfinance's `YFRateLimitError`, as when Yahoo throttles (the call is
+    still counted).
     """
 
     def __init__(self, prices: dict[str, float], currencies: dict[str, str]):
@@ -146,6 +150,7 @@ class FakeYahoo:
         # Fail every history call after this many have succeeded (a crash mid-load).
         self.fail_history_after: int | None = None
         self.history_delay = 0.0
+        self.rate_limited = False
         self._lock = threading.Lock()
 
     @property
@@ -213,6 +218,8 @@ class FakeYahoo:
             self.history_calls.append((symbol, start, end - timedelta(days=1)))
         if self.history_delay:
             time.sleep(self.history_delay)
+        if self.rate_limited:
+            raise YFRateLimitError()
         if self.history_error is not None:
             raise self.history_error
         if symbol in self.history_errors:
@@ -238,6 +245,8 @@ class FakeYahoo:
             @property
             def info(self):
                 fake.info_calls.append(symbol)
+                if fake.rate_limited:
+                    raise YFRateLimitError()
                 return dict(fake.infos.get(symbol, {"trailingPegRatio": None}))
 
             def history(self, **kwargs):
@@ -247,6 +256,8 @@ class FakeYahoo:
 
     def Search(self, query, **kwargs):  # noqa: N802 - mirrors yfinance's API
         self.search_calls.append(query)
+        if self.rate_limited:
+            raise YFRateLimitError()
         if self.search_error is not None:
             raise self.search_error
 
@@ -266,6 +277,24 @@ def clock(monkeypatch):
         current[0] = day
 
     return set_today
+
+
+class ThrottleClock:
+    def __init__(self):
+        self.now = datetime.now(timezone.utc)
+
+    def advance(self, by: timedelta) -> None:
+        self.now += by
+
+
+@pytest.fixture
+def throttle_clock(monkeypatch):
+    """Pin the throttle's clock (`throttle.now`) to the real time when the
+    test starts, so pauses end in the real future, as the in-memory queue's
+    `scheduled_at` expects; `advance` moves it forward."""
+    clock = ThrottleClock()
+    monkeypatch.setattr(throttle, "now", lambda: clock.now)
+    return clock
 
 
 @pytest.fixture
@@ -303,7 +332,7 @@ def auth_headers():
 
 TABLES = (
     "daily_bars", "splits", "instruments", "tracked_instruments", "tracked_currencies",
-    "fx_rates", "nightly_runs", "nightly_run_symbols",
+    "fx_rates", "nightly_runs", "nightly_run_symbols", "provider_throttle",
 )
 
 
