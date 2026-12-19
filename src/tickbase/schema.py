@@ -112,12 +112,14 @@ tracked_instruments = sa.Table(
     metadata,
     # No foreign key: tracking is recorded before the facts are loaded.
     sa.Column("symbol", SYMBOL, primary_key=True),
-    # The earliest date any App asked for. Only ever moves earlier.
+    # The date its Daily Bars are kept from: the History Floor, or an App's
+    # earlier date (`tracking.record`). Only ever moves earlier.
     sa.Column("since", sa.Date, nullable=False),
-    # The `since` the last completed backward load reached: every bar the
-    # provider has from here up to the earliest stored bar is stored. Null
-    # until the first load completes. Lets gap detection skip ranges the
-    # provider has no bars for (before an IPO, holidays) instead of asking again.
+    # How far back the loads have reached: every bar the provider has from
+    # here up to the earliest stored bar is stored. Null until the first load
+    # (the App's range) completes; the Nightly Run lowers it a window at a
+    # time towards `since`. Lets gap detection skip ranges the provider has
+    # no bars for (before an IPO, holidays) instead of asking again.
     sa.Column("loaded_since", sa.Date),
     sa.Column(
         "tracked_at",

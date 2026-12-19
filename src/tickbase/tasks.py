@@ -7,6 +7,7 @@ the seed command.
 """
 
 import asyncio
+import functools
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -108,11 +109,17 @@ async def _run_sync(
 
 
 @app.task(retry=DEFAULT_RETRY, pass_context=True)
-async def sync_instrument(context: JobContext, symbol: str, run_id: int | None = None) -> str:
+async def sync_instrument(
+    context: JobContext, symbol: str, run_id: int | None = None, asked_since: str | None = None
+) -> str:
     """Load a Tracked Instrument's missing history (first load, backward
     extension, forward gap, restatement). Queued by `track` and by the Nightly
     Run (`run_id`) with a per-Symbol queueing lock (`queueing_lock_for`), so a
     Symbol is queued at most once at a time.
+
+    A job `track` queued carries the App's date (`asked_since`, ISO) and loads
+    that range in full; a Nightly Run job fills the forward gap and deepens
+    the series at most one window towards the History Floor (`tickbase.sync`).
 
     Safe to repeat or to kill midway: it recomputes its gaps from what is
     stored and commits in contiguous windows (see `tickbase.sync`).
@@ -123,9 +130,17 @@ async def sync_instrument(context: JobContext, symbol: str, run_id: int | None =
     including `failed` once its retries are spent. Once loaded, its currency
     (tracked from the same `since`) is queued for a load if it needs one.
     While Yahoo is throttling Tickbase it re-queues itself for the end of the
-    pause instead of failing (`_run_sync`).
+    pause instead of failing (`_run_sync`), with the same arguments.
     """
-    outcome = await _run_sync(context, sync.sync_instrument, symbol, run_id, nightly.INSTRUMENT, queue_sync)
+    asked = date.fromisoformat(asked_since) if asked_since is not None else None
+    outcome = await _run_sync(
+        context,
+        functools.partial(sync.sync_instrument, asked_since=asked),
+        symbol,
+        run_id,
+        nightly.INSTRUMENT,
+        functools.partial(queue_sync, asked_since=asked),
+    )
     if outcome == "ready":
         await queue_currency_loads(symbols=[symbol])
     return outcome
@@ -148,10 +163,22 @@ def currency_queueing_lock_for(currency: str) -> str:
     return f"sync_currency:{currency}"
 
 
-async def queue_sync(symbol: str, run_id: int | None = None, at: datetime | None = None) -> bool:
-    """Queue `sync_instrument` for a Symbol (to run from `at`, if given),
-    unless one is already waiting. Returns whether it was queued."""
-    args = {"symbol": symbol} if run_id is None else {"symbol": symbol, "run_id": run_id}
+async def queue_sync(
+    symbol: str, run_id: int | None = None, at: datetime | None = None, asked_since: date | None = None
+) -> bool:
+    """Queue `sync_instrument` for a Symbol (to run from `at`, if given; to
+    load an App's range from `asked_since`, if given), unless one is already
+    waiting. Returns whether it was queued.
+
+    A job already waiting keeps its own arguments: a Nightly Run job waiting
+    when `track` asks for an earlier range deepens one window a night instead
+    of loading that range at once (a rare overlap; the next `track` of the
+    Symbol loads it inline)."""
+    args: dict = {"symbol": symbol}
+    if run_id is not None:
+        args["run_id"] = run_id
+    if asked_since is not None:
+        args["asked_since"] = asked_since.isoformat()
     try:
         await sync_instrument.configure(queueing_lock=queueing_lock_for(symbol), schedule_at=at).defer_async(**args)
     except AlreadyEnqueued:
@@ -287,10 +314,12 @@ class TrackResult:
 async def track_and_load(
     symbols: Sequence[str], currencies: Sequence[str], since: date, inline_limit: int | None = None
 ) -> TrackResult:
-    """`track`: keep these Symbols (already normalized) and currencies fresh
-    from `since`, load the first `inline_limit` Symbols that need a load
-    inline (default `tracking.TRACK_INLINE_LIMIT`) and queue the rest, then
-    queue the FX Rates loads that are needed. Blocking work runs in threads.
+    """`track`: keep these Symbols (already normalized) fresh from the
+    History Floor (or `since`, if earlier) and currencies from `since`, load
+    the first `inline_limit` Symbols that need a load inline (default
+    `tracking.TRACK_INLINE_LIMIT`) and queue the rest, then queue the FX
+    Rates loads that are needed. Loads bring in the range from `since`; the
+    Nightly Run deepens it to the floor. Blocking work runs in threads.
 
     Shared by `POST /v1/instruments/track` and the seed command (which loads
     nothing inline). Tracking what is already loaded queues nothing.
@@ -304,12 +333,12 @@ async def track_and_load(
     new_jobs: list[str] = []
     # Queue first, so the worker starts on them while the inline loads run.
     for symbol in queued:
-        if await queue_sync(symbol):
+        if await queue_sync(symbol, asked_since=since):
             new_jobs.append(symbol)
         statuses[symbol] = "queued"
     for symbol in inline:
-        outcome = await asyncio.to_thread(tracking.load_inline, symbol)
-        if outcome == "queued" and await queue_sync(symbol):
+        outcome = await asyncio.to_thread(tracking.load_inline, symbol, since)
+        if outcome == "queued" and await queue_sync(symbol, asked_since=since):
             new_jobs.append(symbol)
         statuses[symbol] = outcome
 

@@ -59,7 +59,8 @@ POST /v1/instruments/track
 - `ready`: its history from `since` is stored and readable now. `queued`: a background job loads it; read it later (`bars/query` reports it `pending` until then). `not_found`: Yahoo doesn't know the Symbol, and it is not tracked. A queued Symbol is untracked only if Yahoo still doesn't know it on the job's last retry (one empty answer from Yahoo is not enough).
 - The first 3 Symbols that need a load are loaded before the call returns; the rest are queued, so tracking many Symbols returns quickly. A Symbol whose inline load fails (Yahoo error, or another loader holding it for over 30 s) is queued instead.
 - Only finished sessions are stored (dated before today in UTC). From then on the [Nightly Run](#nightly-run) keeps it fresh.
-- **Currencies.** Each Symbol's currency is tracked automatically from the same `since`, and `currencies` tracks more (case is kept: `GBp` is pence). Their FX Rates (`GET /v1/fx/rates`) are loaded by background jobs: a currency's `status` is `ready` (its rates from `since` are stored) or `queued` (read them later; `fx/rates` reports it `pending` until then). A sub-unit currency (`GBp`, `GBX`, `ZAc`, `ILA`) is tracked as its parent (`GBP`, `ZAR`, `ILS`); `USD` is the anchor and always `ready`. A currency Yahoo has no `<CCY>USD=X` pair for is untracked on its job's last retry.
+- **History Floor.** Tickbase keeps every Tracked Instrument's Daily Bars from **2000-01-01** (or its listing date, if later), whatever `since` an App asked for; a `since` earlier than that is kept instead. `track` loads only the range from `since` (so adding a Symbol stays fast, and `ready` means that range is stored); the older history arrives over the following nights, one 5-year window a night (see [History Floor](#history-floor)). `bars/bounds` shows how far back a Symbol is stored.
+- **Currencies.** Each Symbol's currency is tracked automatically from the date its bars are kept from (the History Floor, or an earlier `since`), and `currencies` tracks more (case is kept: `GBp` is pence). Their FX Rates (`GET /v1/fx/rates`) are loaded by background jobs: a currency's `status` is `ready` (its rates from `since` are stored) or `queued` (read them later; `fx/rates` reports it `pending` until then). A sub-unit currency (`GBp`, `GBX`, `ZAc`, `ILA`) is tracked as its parent (`GBP`, `ZAR`, `ILS`); `USD` is the anchor and always `ready`. A currency Yahoo has no `<CCY>USD=X` pair for is untracked on its job's last retry.
 - At most 500 Symbols and 100 currencies per request.
 
 ### `POST /v1/bars/query`
@@ -116,7 +117,7 @@ Each Symbol's stored date range: the dates of its first and last stored Daily Ba
 
 ### `GET /v1/splits?symbols=AAPL,SAN.MC`
 
-Stored Splits per Symbol, oldest first. **It never calls Yahoo.** Splits come with every Daily Bar fetch, so a Tracked Instrument's Splits cover its stored range (from its `since`). At most 500 Symbols.
+Stored Splits per Symbol, oldest first. **It never calls Yahoo.** Splits come with every Daily Bar fetch, so a Tracked Instrument's Splits cover its stored range. At most 500 Symbols.
 
 ```json
 {
@@ -235,7 +236,8 @@ Tracked Instruments and tracked currencies stay fresh without any App visiting. 
 - **When Yahoo throttles** ("Too Many Requests"), Tickbase backs off instead of failing: Yahoo fetches pause for 5 minutes, doubling with each throttle in a row up to 2 hours, and a clean fetch resets the backoff. Each job that meets the throttle, or finds the pause on, re-queues itself for the end of the pause (same Symbol, same run) without calling Yahoo or spending a retry, so a throttled night ends late, not `failed`. The pause is shared by the worker and `track`'s inline loads (which queue the Symbol instead). It shows in `/v1/status` (`yahoo`) and in the logs (`Yahoo is throttling Tickbase ...`, `... Yahoo fetches paused until ...`, `Yahoo answered again; backoff reset`). A throttle is never mistaken for an unknown Symbol.
 - **Stale Instruments** (no new Daily Bars for about 10 trading days, e.g. halted or delisted) are checked about weekly instead of nightly. Nothing is ever deleted: once one gets new bars it is checked nightly again.
 - **Restatement.** Yahoo restates every earlier bar when a Split or a dividend happens (raw closes by Splits, adjusted closes by both). So when a job's new bars bring a Split not stored yet or any dividend, it doesn't store them: it re-fetches the Instrument's whole stored range in one request and replaces the stored bars and Splits **in one transaction**. If the fetch or the write fails, the previous series stays exactly as it was (never half-restated), and the job's retry (or the next night) finds the same event and restates. A re-fetch that doesn't reach back to the earliest stored bar is refused rather than losing history: the job fails and shows in `/v1/status`. Dividend payers restate a few times a year; each is one Yahoo request per Instrument.
-- **FX Rates** follow the same gap logic (finished sessions only, safe to repeat, retries, outcome in `/v1/status`). A currency is never Stale.
+- **Backfill to the [History Floor](#history-floor).** After the forward gap, an Instrument's job fetches **at most one 5-year window** of the history it lacks down to the floor, the newest first, so a Symbol holding a few years reaches 2000 in about 5 nights and the night's fresh bars never wait on it. A window just older than the stored series that comes back empty means the Symbol's history starts after it (its listing): it is recorded as complete and that range is never asked for again. Backward windows never restate: older bars come in the provider's current basis.
+- **FX Rates** follow the same gap logic (finished sessions only, safe to repeat, retries, outcome in `/v1/status`). A currency is never Stale. A tracked currency's missing history is loaded in one job, not a window a night (a currency is a handful of requests).
 
 **Trigger a run by hand** (e.g. after downtime over 05:00 UTC), from the worker's container (or a checkout with the venv and `DATABASE_URL`):
 
@@ -247,6 +249,28 @@ It fails with "already a job in the queue with the queueing lock nightly_sync" i
 
 ```bash
 curl -s -H "X-App-Key: <key>" https://<tickbase domain>/v1/status
+```
+
+## History Floor
+
+Tickbase keeps every Tracked Instrument's Daily Bars from the **History Floor**, 2000-01-01 (one setting, `HISTORY_FLOOR` in `tickbase.config`; the compose file doesn't set it), or from its listing date if later, whatever date an App asked for. An App's `since` only matters when it is earlier than the floor. About 0.9 MB per Symbol from 2000. Reads that give a date range stay as fast as before (bars are indexed by Symbol and date); an open-ended `bars/query` returns everything stored, so give Apps' reads a window.
+
+- **New Symbols.** `track` loads the range from the App's `since` right away (inline for the first 3, the rest as queued jobs that carry that date), and the Nightly Run deepens it to the floor one 5-year window a night ([Nightly Run](#nightly-run)).
+- **Instruments tracked before the floor existed** keep their App's date until a one-off command moves them back to it:
+
+  ```bash
+  python -m tickbase.history_floor --dry-run   # how many it would move (changes nothing)
+  python -m tickbase.history_floor             # move every Tracked Instrument's start date back to the floor
+  ```
+
+  It only lowers each Tracked Instrument's `since` (an earlier one is kept) and **fetches nothing**; running it again moves nothing. From the next Nightly Run on, each Instrument's job fetches one 5-year window back per night, so most Symbols (2 to 5 years stored) reach 2000 in about 5 nights. Their currencies are tracked from the floor too, and each currency's FX Rates back to it load in one job on the first night. Each run prints how many Tracked Instruments are still being backfilled; run it again (a no-op) to follow progress. Apps then see deeper `bars/bounds`, older bars and Splits as they arrive.
+
+**On Coolify**, run it once from the worker's container after deploying (it has the code and `DATABASE_URL`):
+
+```bash
+docker ps --format '{{.Names}}' | grep '^tickbase-worker-'
+docker exec <tickbase-worker container> python -m tickbase.history_floor --dry-run
+docker exec <tickbase-worker container> python -m tickbase.history_floor
 ```
 
 ## App keys

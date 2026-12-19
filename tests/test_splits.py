@@ -11,8 +11,9 @@ pytestmark = pytest.mark.usefixtures("database")
 
 
 def load(symbol, since):
+    """What `track` does for one Symbol: record it, load the App's range."""
     tracking.record([symbol], [], since)
-    assert sync.sync_instrument(symbol, 5) == "ready"
+    assert sync.sync_instrument(symbol, 5, asked_since=since) == "ready"
 
 
 def get_splits(client, headers, symbols):

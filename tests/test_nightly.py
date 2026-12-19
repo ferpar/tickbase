@@ -23,7 +23,7 @@ def load(*symbols, since=SINCE):
     """Track and load Symbols, as `track` would, up to LAST_SESSION."""
     tracking.record(list(symbols), [], since)
     for symbol in symbols:
-        assert sync.sync_instrument(symbol, 5) == "ready"
+        assert sync.sync_instrument(symbol, 5, asked_since=since) == "ready"
 
 
 def stored_dates(engine, symbol):
@@ -47,33 +47,6 @@ def sync_jobs(connector, status=None):
         job for job in connector.jobs.values()
         if job["task_name"] == SYNC_TASK and (status is None or job["status"] == status)
     ]
-
-
-@pytest.fixture
-def night(clock, yahoo):
-    """Move Tickbase's clock and the fake provider to a night's date."""
-
-    def at(day: date) -> None:
-        clock(day)
-        yahoo.today = day
-
-    return at
-
-
-@pytest.fixture
-def worker(queue_connector, monkeypatch):
-    """Run the queued jobs until none is left to run now. Retries are due at
-    once (as if their backoff had passed). Periodic tasks are left out so the
-    worker never defers a real run by itself."""
-    monkeypatch.setattr(queue_app.periodic_registry, "periodic_tasks", {})
-
-    async def run() -> None:
-        for job in queue_connector.jobs.values():
-            if job["status"] == "todo":
-                job["scheduled_at"] = None
-        await queue_app.run_worker_async(wait=False, install_signal_handlers=False)
-
-    return run
 
 
 async def test_the_run_queues_one_job_per_tracked_instrument_and_no_duplicates(yahoo, queue_connector):

@@ -132,5 +132,5 @@ def test_a_sync_with_nothing_to_fetch_does_not_reset_the_backoff(yahoo, throttle
 def test_a_throttled_inline_load_is_queued(yahoo, throttle_clock):
     tracking.record(["AAPL"], [], SINCE)
     yahoo.rate_limited = True
-    assert tracking.load_inline("AAPL") == "queued"
+    assert tracking.load_inline("AAPL", SINCE) == "queued"
     assert throttle.current().throttles == 1
