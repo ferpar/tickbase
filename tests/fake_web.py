@@ -224,6 +224,11 @@ class FakeWeb:
             FakeWeb._tv_hit("ASML", "NASDAQ", "US", "USD", "stock", "US0214411001"),
         ],
         "SANT": [],  # nothing
+        # Searching by an ISIN: TradingView highlights the match in the ISIN
+        # too, not only in the ticker.
+        "FR0000120321": [
+            {**FakeWeb._tv_hit("OR", "EURONEXT", "FR", "EUR", "stock"), "symbol": "OR", "isin": "<em>FR0000120321</em>"},
+        ],
     })
     tv_statuses: list[int] = field(default_factory=list)
 

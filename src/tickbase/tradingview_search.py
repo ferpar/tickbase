@@ -109,7 +109,7 @@ def search(client: httpx.Client, text: str, exchange: str | None = None) -> list
                 country=(hit.get("country") or "").strip() or None,
                 currency=(hit.get("currency_code") or "").strip() or None,
                 type=(hit.get("type") or "").strip().lower() or None,
-                isin=(hit.get("isin") or "").strip() or None,
+                isin=_strip(hit.get("isin")),
             )
         )
     return out
