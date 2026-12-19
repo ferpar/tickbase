@@ -35,9 +35,23 @@ Follows the job-safety rules of ADR 0001:
   recorded and raised the same way (windows committed before it stay), and a
   run that fetched cleanly resets the backoff (`tickbase.throttle`).
 
+- **The History Floor, one window a night.** A Tracked Instrument's `since`
+  is the History Floor (`config.history_floor`), or an App's earlier date
+  (`tracking.record`). A load an App asked for (`track`, inline or queued:
+  `asked_since`) brings in the App's range in full and nothing older, so
+  adding a Symbol stays fast. Any other run (the Nightly Run's) fills the
+  forward gap first, then fetches at most one window (`WINDOW_DAYS`) of the
+  backward gap, the newest, so the series deepens towards `since` one window
+  a night and that night's fresh bars never wait on it. `loaded_since`
+  records how deep it got. A window older than the stored series that comes
+  back empty means the provider's history starts after it (the listing
+  date): `loaded_since` moves straight to `since`, so the range is never
+  asked for again.
+
 Currencies follow the same rules with their own lock (`currency_lock`): the
 rates are the daily closes of the `<CCY>USD=X` pair (`tickbase.fx`), and
-there is nothing to restate.
+there is nothing to restate. A currency's backward gap is loaded in one run,
+not a window a night: there are few, and each is a handful of requests.
 
 The Nightly Run (`tickbase.nightly`) queues the same `sync_instrument` job for
 every Tracked Instrument, and `sync_currency` for every tracked currency, so
@@ -94,10 +108,13 @@ class SymbolUnknown(Exception):
 
 @dataclass(frozen=True)
 class Gaps:
-    """Inclusive date ranges still to fetch; None when there is nothing."""
+    """Inclusive date ranges still to fetch (None when there is nothing), and
+    the `loaded_since` the series reaches once `backward` is stored (None:
+    unchanged)."""
 
     backward: tuple[date, date] | None
     forward: tuple[date, date] | None
+    reaches: date | None
 
 
 def plan_gaps(
@@ -106,6 +123,7 @@ def plan_gaps(
     earliest: date | None,
     latest: date | None,
     today: date,
+    one_window: bool = False,
 ) -> Gaps:
     """What a Tracked Instrument is missing, from its stored bounds.
 
@@ -113,6 +131,10 @@ def plan_gaps(
     starts at the earliest stored bar, or at `loaded_since` if the provider
     was already asked further back and had nothing. Forward: after the latest
     stored bar, once the latest finished weekday is past it.
+
+    `one_window` is the Nightly Run's pace towards the History Floor: the
+    backward gap is cut to its newest `WINDOW_DAYS`, and a series loaded with
+    no bars at all has none (there is nothing to deepen below).
     """
     last_finished = today - timedelta(days=1)
     known = [d for d in (earliest, loaded_since) if d is not None]
@@ -121,9 +143,19 @@ def plan_gaps(
     if covered is None:
         # Nothing stored and never loaded: the whole range is one backward gap.
         backward = (since, last_finished) if since <= last_finished else None
-        return Gaps(backward=backward, forward=None)
+        if backward is not None and one_window:
+            backward = _newest_window(backward)
+        return Gaps(backward=backward, forward=None, reaches=backward[0] if backward else since)
 
     backward = (since, covered - timedelta(days=1)) if since < covered else None
+    reaches: date | None = since
+    if backward is not None and one_window:
+        if earliest is None:
+            backward, reaches = None, None
+        else:
+            backward = _newest_window(backward)
+    if backward is not None:
+        reaches = backward[0]
     if latest is None:
         # Loaded before but the provider had no bars: ask again from where
         # the last load started.
@@ -133,7 +165,11 @@ def plan_gaps(
     else:
         start = None
     forward = (start, last_finished) if start is not None and start <= last_finished else None
-    return Gaps(backward=backward, forward=forward)
+    return Gaps(backward=backward, forward=forward, reaches=reaches)
+
+
+def _newest_window(gap: tuple[date, date]) -> tuple[date, date]:
+    return (max(gap[0], gap[1] - timedelta(days=WINDOW_DAYS - 1)), gap[1])
 
 
 def windows(start: date, end: date, newest_first: bool, size_days: int | None = None) -> list[tuple[date, date]]:
@@ -346,16 +382,20 @@ def _fill_forward(conn: Connection, symbol: str, gap: tuple[date, date]) -> int:
     return stored
 
 
-def sync_instrument(symbol: str, lock_timeout_seconds: float, untrack_unknown: bool = True) -> Outcome:
+def sync_instrument(
+    symbol: str, lock_timeout_seconds: float, untrack_unknown: bool = True, asked_since: date | None = None
+) -> Outcome:
     """Bring a Tracked Instrument's stored history in line with its tracking.
 
     Loads its facts if they aren't stored and tracks its currency from its
     `since` (`fx.track`; the caller queues that currency's load), fills the
-    backward gap down to its
-    `since`, then the forward gap up to the last finished session, restating
-    the whole stored series instead when the forward gap brings a new Split
-    or a dividend. Returns
-    `untracked` if nothing tracks it. Raises `SymbolBusy` if another loader
+    forward gap up to the last finished session (restating the whole stored
+    series instead when it brings a new Split or a dividend), then the
+    backward gap. With `asked_since` (a load `track` asked for), the backward
+    gap is the App's range, down to `asked_since`, in full; without (the
+    Nightly Run), it is at most one window deeper towards `since` (the
+    History Floor; see the module docstring). Returns `untracked` if nothing
+    tracks it. Raises `SymbolBusy` if another loader
     holds it past the timeout, and `yahoo.ProviderError` if a fetch fails;
     whatever was committed before stays, and a rerun resumes from it. While
     Yahoo is throttling Tickbase it raises `throttle.Throttled` (a
@@ -399,30 +439,48 @@ def sync_instrument(symbol: str, lock_timeout_seconds: float, untrack_unknown: b
 
         earliest, latest = stored_bounds(conn, symbol)
         conn.commit()
-        gaps = plan_gaps(tracked.since, tracked.loaded_since, earliest, latest, finished_bars.today())
-
-        if gaps.backward is not None:
-            stored = _fill_backward(conn, symbol, gaps.backward)
-            logger.info("%s: %d bars stored back to %s", symbol, stored, gaps.backward[0])
-        # Every bar the provider has from `since` up is now stored. Only ever
-        # moves earlier: a track that lowered `since` meanwhile leaves a new
-        # backward gap for its own job.
-        conn.execute(
-            sa.update(tracked_instruments)
-            .where(
-                tracked_instruments.c.symbol == symbol,
-                sa.or_(
-                    tracked_instruments.c.loaded_since.is_(None),
-                    tracked_instruments.c.loaded_since > tracked.since,
-                ),
-            )
-            .values(loaded_since=tracked.since)
+        deepening = asked_since is None
+        gaps = plan_gaps(
+            tracked.since if deepening else asked_since,
+            tracked.loaded_since,
+            earliest,
+            latest,
+            finished_bars.today(),
+            one_window=deepening,
         )
-        conn.commit()
 
+        # Forward first: tonight's bars never wait on a backward fetch.
         if gaps.forward is not None:
             stored = _fill_forward(conn, symbol, gaps.forward)
             logger.info("%s: %d bars stored up to %s", symbol, stored, gaps.forward[1])
+
+        reaches = gaps.reaches
+        if gaps.backward is not None:
+            stored = _fill_backward(conn, symbol, gaps.backward)
+            logger.info("%s: %d bars stored back to %s", symbol, stored, gaps.backward[0])
+            if deepening and stored == 0 and earliest is not None:
+                # A whole window just older than the stored series is empty:
+                # the provider's history starts after it (the listing date).
+                # Nothing older to ask for, now or on later nights.
+                logger.info("%s: no bars before %s; history starts there", symbol, earliest)
+                reaches = tracked.since
+        # Every bar the provider has from `reaches` up is now stored. Only
+        # ever moves earlier: a track that lowered `since` meanwhile leaves a
+        # new backward gap for its own job.
+        if reaches is not None:
+            conn.execute(
+                sa.update(tracked_instruments)
+                .where(
+                    tracked_instruments.c.symbol == symbol,
+                    sa.or_(
+                        tracked_instruments.c.loaded_since.is_(None),
+                        tracked_instruments.c.loaded_since > reaches,
+                    ),
+                )
+                .values(loaded_since=reaches)
+            )
+            conn.commit()
+
         if not known or gaps.backward is not None or gaps.forward is not None:
             throttle.clear()  # it fetched from Yahoo cleanly
         return "ready"

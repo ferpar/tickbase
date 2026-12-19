@@ -38,7 +38,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 from procrastinate.testing import InMemoryConnector  # noqa: E402
 from yfinance.exceptions import YFPricesMissingError, YFRateLimitError, YFTzMissingError  # noqa: E402
 
-from tickbase import db, finished_bars, quotes, throttle, yahoo as yahoo_module  # noqa: E402
+from tickbase import db, finished_bars, quotes, throttle, tracking, yahoo as yahoo_module  # noqa: E402
 from tickbase.config import to_sqlalchemy_url  # noqa: E402
 from tickbase.main import app  # noqa: E402
 from tickbase.queue import app as queue_app  # noqa: E402
@@ -279,6 +279,21 @@ def clock(monkeypatch):
     return set_today
 
 
+@pytest.fixture(autouse=True)
+def history_floor(monkeypatch):
+    """Pin the History Floor (`tracking.history_floor`). By default there is
+    none (`date.max`): every Tracked Instrument is kept from its App's date,
+    so tests about loading aren't about the floor. Returns a setter; the
+    floor's own tests set it (`set_floor(HISTORY_FLOOR)`)."""
+    current = [date.max]
+    monkeypatch.setattr(tracking, "history_floor", lambda: current[0])
+
+    def set_floor(day: date) -> None:
+        current[0] = day
+
+    return set_floor
+
+
 class ThrottleClock:
     def __init__(self):
         self.now = datetime.now(timezone.utc)
@@ -315,6 +330,33 @@ def queue_connector():
     connector = InMemoryConnector()
     with queue_app.replace_connector(connector):
         yield connector
+
+
+@pytest.fixture
+def night(clock, yahoo):
+    """Move Tickbase's clock and the fake provider to a night's date."""
+
+    def at(day: date) -> None:
+        clock(day)
+        yahoo.today = day
+
+    return at
+
+
+@pytest.fixture
+def worker(queue_connector, monkeypatch):
+    """Run the queued jobs until none is left to run now. Retries are due at
+    once (as if their backoff had passed). Periodic tasks are left out so the
+    worker never defers a real run by itself."""
+    monkeypatch.setattr(queue_app.periodic_registry, "periodic_tasks", {})
+
+    async def run() -> None:
+        for job in queue_connector.jobs.values():
+            if job["status"] == "todo":
+                job["scheduled_at"] = None
+        await queue_app.run_worker_async(wait=False, install_signal_handlers=False)
+
+    return run
 
 
 @pytest.fixture

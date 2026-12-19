@@ -1,5 +1,6 @@
 """Settings, read from the environment."""
 
+from datetime import date
 from functools import lru_cache
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -20,6 +21,14 @@ class Settings(BaseSettings):
     # default: the api is public, and its shape is no one else's business.
     # docker-compose.dev.yml turns it on.
     docs_enabled: bool = False
+
+    # HISTORY_FLOOR: the History Floor (GLOSSARY). Tickbase keeps every Tracked
+    # Instrument's Daily Bars from this date (or its listing, if later),
+    # whatever date an App asked for; an App's date only matters when it is
+    # earlier. The Nightly Run deepens each series towards it one window a
+    # night (`tickbase.sync`); `python -m tickbase.history_floor` moves the
+    # Tracked Instruments recorded before it back to it.
+    history_floor: date = date(2000, 1, 1)
 
     # OPENFIGI_API_KEY: OpenFIGI api key for the ISIN backfill's cross-check (optional: without
     # one it runs within the free limits, just slower). See tickbase.openfigi.

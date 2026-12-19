@@ -229,7 +229,10 @@ def tickbase_actions(plan: Plan) -> dict[tuple[str, str], str]:
                     out[(kind, t.key)] = "track"
                 elif row.loaded_since is None:
                     out[(kind, t.key)] = "load"
-                elif min(row.since, t.since) < row.loaded_since:
+                elif (t.since if key == "symbol" else min(row.since, t.since)) < row.loaded_since:
+                    # A Symbol's `since` is the History Floor, which the
+                    # Nightly Run reaches on its own; only the seed's date
+                    # makes `run` load anything.
                     out[(kind, t.key)] = f"extend back from {row.loaded_since}"
                 else:
                     out[(kind, t.key)] = "nothing"

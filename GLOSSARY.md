@@ -38,17 +38,21 @@ _Avoid_: exchange rate table, forex price
 **Tracked Instrument**:
 An Instrument an app asked Tickbase to keep fresh from a given date.
 
+**History Floor**:
+The date from which Tickbase keeps every Tracked Instrument's Daily Bars, whatever date an App asked for (or the listing date, if later). An App's date only matters when it is earlier.
+_Avoid_: lookback, history depth
+
 **Tracked currency**:
 A currency whose FX Rates Tickbase keeps fresh from a given date: asked for by an App, or the currency of a Tracked Instrument (from that Instrument's date). Sub-units are tracked as their parent.
 
 **First load**:
-Loading a newly Tracked Instrument's history from its `since`. Until it finishes, the Instrument is *pending*.
+Loading a newly Tracked Instrument's history from the date the App asked for (the Nightly Run deepens it to the History Floor afterwards). Until it finishes, the Instrument is *pending*.
 
 **Stale**:
 A Tracked Instrument that has received no new Daily Bars for about 10 trading days. The Nightly Run checks it about weekly instead of nightly; its history is never deleted.
 
 **Nightly Run**:
-The nightly refresh, around 05:00 UTC from Tuesday to Saturday: one sync job per Tracked Instrument and per tracked currency fills the gap up to the last finished session.
+The nightly refresh, around 05:00 UTC from Tuesday to Saturday: one sync job per Tracked Instrument and per tracked currency fills the gap up to the last finished session; an Instrument's job then deepens its history by one 5-year window towards the History Floor.
 _Avoid_: cron, batch
 
 **Throttle**:

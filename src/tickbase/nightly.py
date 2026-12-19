@@ -7,7 +7,8 @@ run, picks the Tracked Instruments that are due, and queues one
 Symbol already waiting in the queue (from `track`, or an earlier run) is not
 queued twice. Each job is the ordinary per-Symbol sync (`tickbase.sync`): it
 works out its own gaps from what is stored, so it fills the forward gap up to
-the last finished session, finishes a first load that never completed, and is
+the last finished session, then deepens the series by at most one window
+towards the History Floor, finishes a first load that never completed, and is
 harmless when it runs twice or dies halfway (ADR 0001).
 
 Why 05:00 UTC, Tuesday to Saturday: a bar is stored only once its date is
@@ -96,7 +97,7 @@ class TrackedState:
 def is_stale(state: TrackedState, today: date) -> bool:
     """Stale: loaded, but no new Daily Bars for about 10 trading days. An
     Instrument whose first load hasn't finished is pending, not Stale."""
-    return state.loaded_since is not None and tracking.is_stale(state.latest, state.since, today)
+    return state.loaded_since is not None and tracking.is_stale(state.latest, state.loaded_since, today)
 
 
 def is_due(state: TrackedState, today: date) -> bool:

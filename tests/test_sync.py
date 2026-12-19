@@ -51,7 +51,7 @@ def test_first_load_stores_every_finished_session_from_since(database, yahoo):
 def test_first_load_commits_newest_window_first(database, yahoo, monkeypatch):
     monkeypatch.setattr(sync, "WINDOW_DAYS", 30)
     tracking.record(["AAPL"], [], date(2026, 6, 1))
-    sync.sync_instrument("AAPL", 5)
+    sync.sync_instrument("AAPL", 5, asked_since=date(2026, 6, 1))
     starts = [start for _, start, _ in yahoo.history_calls]
     assert starts == sorted(starts, reverse=True)
     assert len(starts) > 5
@@ -64,7 +64,7 @@ def test_killed_mid_load_leaves_a_contiguous_series_that_finishes_on_rerun(datab
 
     yahoo.fail_history_after = 3  # the worker dies during the fourth window
     with pytest.raises(ProviderError):
-        sync.sync_instrument("AAPL", 5)
+        sync.sync_instrument("AAPL", 5, asked_since=since)
 
     partial = stored_dates(database, "AAPL")
     assert partial, "the first windows were committed"
@@ -77,7 +77,7 @@ def test_killed_mid_load_leaves_a_contiguous_series_that_finishes_on_rerun(datab
     # The restarted worker recomputes the gap from what is stored.
     yahoo.fail_history_after = None
     calls_before = len(yahoo.history_calls)
-    assert sync.sync_instrument("AAPL", 5) == "ready"
+    assert sync.sync_instrument("AAPL", 5, asked_since=since) == "ready"
     resumed = yahoo.history_calls[calls_before:]
     assert all(end < partial[0] for _, _, end in resumed), "nothing stored is fetched again"
 
@@ -96,10 +96,10 @@ def test_rerun_of_a_loaded_series_fetches_nothing(database, yahoo):
 
 def test_history_before_listing_is_asked_for_once(database, yahoo):
     tracking.record(["NEWCO"], [], date(2020, 1, 1))
-    sync.sync_instrument("NEWCO", 5)
+    sync.sync_instrument("NEWCO", 5, asked_since=date(2020, 1, 1))
     assert stored_dates(database, "NEWCO") == weekdays(date(2026, 11, 2), LAST_SESSION)
     calls = len(yahoo.history_calls)
-    sync.sync_instrument("NEWCO", 5)
+    sync.sync_instrument("NEWCO", 5, asked_since=date(2020, 1, 1))
     assert len(yahoo.history_calls) == calls
 
 

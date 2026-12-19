@@ -45,7 +45,6 @@ def statuses(conn: Connection, symbols: list[str]) -> dict[str, Status]:
         for row in conn.execute(
             sa.select(
                 tracked_instruments.c.symbol,
-                tracked_instruments.c.since,
                 tracked_instruments.c.loaded_since,
             ).where(tracked_instruments.c.symbol.in_(symbols))
         )
@@ -67,7 +66,7 @@ def statuses(conn: Connection, symbols: list[str]) -> dict[str, Status]:
             out[symbol] = "untracked"
         elif row.loaded_since is None:
             out[symbol] = "pending"
-        elif tracking.is_stale(latest.get(symbol), row.since, today):
+        elif tracking.is_stale(latest.get(symbol), row.loaded_since, today):
             out[symbol] = "stale"
         else:
             out[symbol] = "ok"
