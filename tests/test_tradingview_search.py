@@ -38,6 +38,14 @@ def test_search_strips_em_tags_and_reads_fields(web):
     assert hit.isin == "ES0113900J37"
 
 
+def test_search_strips_em_tags_from_the_isin(web):
+    # Searching by an ISIN highlights it in the hit's `isin`; the stored ISIN
+    # must be the bare code, not `<em>FR0000120321</em>`.
+    code, isin = resolve(web, "FR0000120321", "FR", "EUR", "stock", "EURONEXT")
+    assert code == "EURONEXT:OR"
+    assert isin == "FR0000120321"
+
+
 def test_search_requires_origin_header(web):
     # The fake handler asserts Origin is present, as the live one requires it
     # (403 otherwise); a bare client without the provider's headers has none.
