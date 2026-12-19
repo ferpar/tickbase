@@ -211,6 +211,11 @@ With a valid App key (`X-App-Key`) it adds the [Nightly Run](#nightly-run)'s sta
     "failed": {"XYZ.MC": {"error": "ProviderError: history fetch failed for XYZ.MC: ...", "failed_at": "2026-12-15T01:31:02Z"}},
     "stale": ["OLD.MC"],
     "failed_currencies": {}
+  },
+  "yahoo": {
+    "backing_off": true, "paused_until": "2026-12-15T05:13:02Z", "throttles": 2,
+    "first_throttled_at": "2026-12-15T05:03:01Z", "last_throttled_at": "2026-12-15T05:08:02Z",
+    "last_error": "history fetch failed for AAPL: rate limited by Yahoo (Too Many Requests. ...)"
   }
 }
 ```
@@ -219,6 +224,7 @@ With a valid App key (`X-App-Key`) it adds the [Nightly Run](#nightly-run)'s sta
 - `failed`: tracked Symbols whose latest nightly job ended failed, with its last error. The next run queues them again; a later success clears them.
 - `stale`: the Stale Instruments.
 - `failed_currencies`: like `failed`, for tracked currencies.
+- `yahoo`: whether Tickbase is backing off because Yahoo throttled it (see [Nightly Run](#nightly-run)). `backing_off` while Yahoo fetches are paused, until `paused_until`; `throttles` in a row (0 once a clean fetch reset the backoff), since `first_throttled_at`; the latest throttle ever seen (`last_throttled_at`, `last_error`) stays for the record. Backing off leaves `status` `ok`. `null` if it couldn't be read.
 
 ## Nightly Run
 
@@ -226,6 +232,7 @@ Tracked Instruments and tracked currencies stay fresh without any App visiting. 
 
 - **Safe to repeat.** Jobs work out their gaps from what's stored and upsert by (Symbol, date), so a job that runs twice or dies halfway is harmless ([ADR 0001](docs/adr/0001-procrastinate-for-background-jobs.md)). A Symbol already waiting in the queue is not queued again (per-Symbol queueing lock).
 - **Failures.** A failing job retries with exponential backoff (6 attempts over about 23 minutes) and then ends `failed`; it shows in `/v1/status` and the next night's run queues it again. A job left `doing` by a dead worker is re-queued within 10 minutes. One failing Symbol never holds up the others.
+- **When Yahoo throttles** ("Too Many Requests"), Tickbase backs off instead of failing: Yahoo fetches pause for 5 minutes, doubling with each throttle in a row up to 2 hours, and a clean fetch resets the backoff. Each job that meets the throttle, or finds the pause on, re-queues itself for the end of the pause (same Symbol, same run) without calling Yahoo or spending a retry, so a throttled night ends late, not `failed`. The pause is shared by the worker and `track`'s inline loads (which queue the Symbol instead). It shows in `/v1/status` (`yahoo`) and in the logs (`Yahoo is throttling Tickbase ...`, `... Yahoo fetches paused until ...`, `Yahoo answered again; backoff reset`). A throttle is never mistaken for an unknown Symbol.
 - **Stale Instruments** (no new Daily Bars for about 10 trading days, e.g. halted or delisted) are checked about weekly instead of nightly. Nothing is ever deleted: once one gets new bars it is checked nightly again.
 - **Restatement.** Yahoo restates every earlier bar when a Split or a dividend happens (raw closes by Splits, adjusted closes by both). So when a job's new bars bring a Split not stored yet or any dividend, it doesn't store them: it re-fetches the Instrument's whole stored range in one request and replaces the stored bars and Splits **in one transaction**. If the fetch or the write fails, the previous series stays exactly as it was (never half-restated), and the job's retry (or the next night) finds the same event and restates. A re-fetch that doesn't reach back to the earliest stored bar is refused rather than losing history: the job fails and shows in `/v1/status`. Dividend payers restate a few times a year; each is one Yahoo request per Instrument.
 - **FX Rates** follow the same gap logic (finished sessions only, safe to repeat, retries, outcome in `/v1/status`). A currency is never Stale.

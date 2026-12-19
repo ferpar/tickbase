@@ -29,6 +29,12 @@ Follows the job-safety rules of ADR 0001:
   Backward gaps never restate: older bars come in the provider's current
   basis, which is the stored series' basis once restated.
 
+- **Backing off when Yahoo throttles.** Both loaders run inside
+  `throttle.guard()`: while Yahoo fetches are paused they raise
+  `throttle.Throttled` without calling Yahoo, a throttle met mid-run is
+  recorded and raised the same way (windows committed before it stay), and a
+  run that fetched cleanly resets the backoff (`tickbase.throttle`).
+
 Currencies follow the same rules with their own lock (`currency_lock`): the
 rates are the daily closes of the `<CCY>USD=X` pair (`tickbase.fx`), and
 there is nothing to restate.
@@ -52,7 +58,7 @@ from sqlalchemy import Connection
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import OperationalError
 
-from tickbase import db, finished_bars, fx, instruments, yahoo
+from tickbase import db, finished_bars, fx, instruments, throttle, yahoo
 from tickbase.schema import daily_bars, splits, tracked_currencies, tracked_instruments
 from tickbase.yahoo import DailyBar, History, ProviderError, Split
 
@@ -351,7 +357,11 @@ def sync_instrument(symbol: str, lock_timeout_seconds: float, untrack_unknown: b
     or a dividend. Returns
     `untracked` if nothing tracks it. Raises `SymbolBusy` if another loader
     holds it past the timeout, and `yahoo.ProviderError` if a fetch fails;
-    whatever was committed before stays, and a rerun resumes from it.
+    whatever was committed before stays, and a rerun resumes from it. While
+    Yahoo is throttling Tickbase it raises `throttle.Throttled` (a
+    `ProviderError`): before any call during a pause, or when a call meets a
+    throttle (recorded, see `tickbase.throttle`). A run that fetched cleanly
+    resets the backoff.
 
     The provider not knowing the Symbol is only ever asked about while its
     facts aren't stored (a Symbol with facts is never untracked here). Then,
@@ -360,7 +370,7 @@ def sync_instrument(symbol: str, lock_timeout_seconds: float, untrack_unknown: b
     answers a real Symbol with empty facts, so a job passes False until its
     last attempt: one empty answer never untracks a Symbol.
     """
-    with db.engine().connect() as conn, symbol_lock(conn, symbol, lock_timeout_seconds):
+    with throttle.guard(), db.engine().connect() as conn, symbol_lock(conn, symbol, lock_timeout_seconds):
         tracked = conn.execute(
             sa.select(tracked_instruments.c.since, tracked_instruments.c.loaded_since).where(
                 tracked_instruments.c.symbol == symbol
@@ -413,6 +423,8 @@ def sync_instrument(symbol: str, lock_timeout_seconds: float, untrack_unknown: b
         if gaps.forward is not None:
             stored = _fill_forward(conn, symbol, gaps.forward)
             logger.info("%s: %d bars stored up to %s", symbol, stored, gaps.forward[1])
+        if not known or gaps.backward is not None or gaps.forward is not None:
+            throttle.clear()  # it fetched from Yahoo cleanly
         return "ready"
 
 
@@ -424,11 +436,12 @@ def sync_currency(currency: str, lock_timeout_seconds: float, untrack_unknown: b
     Returns `untracked` if nothing tracks it. Before its first load, a pair
     the provider doesn't know is handled like an unknown Symbol: with
     `untrack_unknown` it stops being tracked (`not_found`), without it
-    `SymbolUnknown` is raised. Raises `SymbolBusy` and `yahoo.ProviderError`
-    like `sync_instrument`; whatever was committed stays.
+    `SymbolUnknown` is raised. Raises `SymbolBusy`, `yahoo.ProviderError`
+    and `throttle.Throttled` like `sync_instrument`; whatever was committed
+    stays.
     """
     pair = fx.pair_symbol(currency)
-    with db.engine().connect() as conn, currency_lock(conn, currency, lock_timeout_seconds):
+    with throttle.guard(), db.engine().connect() as conn, currency_lock(conn, currency, lock_timeout_seconds):
         tracked = conn.execute(
             sa.select(tracked_currencies.c.since, tracked_currencies.c.loaded_since).where(
                 tracked_currencies.c.currency == currency
@@ -468,4 +481,6 @@ def sync_currency(currency: str, lock_timeout_seconds: float, untrack_unknown: b
             for start, end in windows(gaps.forward[0], gaps.forward[1], newest_first=False):
                 fx.upsert_rates(conn, currency, yahoo.fetch_history(pair, start, end).bars)
                 conn.commit()
+        if gaps.backward is not None or gaps.forward is not None:
+            throttle.clear()  # it fetched from Yahoo cleanly
         return "ready"

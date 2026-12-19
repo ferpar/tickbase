@@ -3,7 +3,9 @@
 Without a valid App key it reveals nothing beyond the version and whether the
 queue is reachable, so Docker and Coolify health checks need no key. With
 one, it adds `nightly` (the last run, failed Symbols, Stale Instruments),
-which reveals what Apps track and so stays behind the key (see README).
+which reveals what Apps track and so stays behind the key (see README), and
+`yahoo`, whether Tickbase is backing off because Yahoo throttles it (its
+last error names a Symbol, so it stays behind the key too).
 """
 
 import asyncio
@@ -15,7 +17,7 @@ from fastapi import APIRouter
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
-from tickbase import __version__, finished_bars, nightly
+from tickbase import __version__, finished_bars, nightly, throttle
 from tickbase.auth import OptionalApp
 from tickbase.queue import app as queue_app
 
@@ -55,6 +57,19 @@ class NightlyOut(BaseModel):
     failed_currencies: dict[str, FailedSymbolOut]
 
 
+class YahooOut(BaseModel):
+    # True while Yahoo fetches are paused because Yahoo throttled Tickbase.
+    backing_off: bool
+    paused_until: datetime | None
+    # Throttles in a row (each doubles the pause, up to 2 h); 0 once a clean
+    # fetch reset the backoff.
+    throttles: int
+    first_throttled_at: datetime | None
+    # The latest throttle ever seen, kept after a reset.
+    last_throttled_at: datetime | None
+    last_error: str | None
+
+
 class StatusResponse(BaseModel):
     status: Literal["ok", "degraded"]
     version: str
@@ -62,6 +77,7 @@ class StatusResponse(BaseModel):
     queue: Literal["ok", "unavailable"]
     # Only with a valid App key (and null if it couldn't be read).
     nightly: NightlyOut | None = None
+    yahoo: YahooOut | None = None
 
 
 async def _queue_ok() -> bool:
@@ -87,6 +103,11 @@ def _nightly() -> NightlyOut:
     )
 
 
+def _yahoo() -> YahooOut:
+    state = throttle.current()
+    return YahooOut(backing_off=state.paused(throttle.now()), **vars(state))
+
+
 @router.get("/status", response_model=StatusResponse, response_model_exclude_unset=True)
 async def get_status(caller: OptionalApp) -> StatusResponse:
     queue_ok = await _queue_ok()
@@ -101,4 +122,9 @@ async def get_status(caller: OptionalApp) -> StatusResponse:
         except Exception:
             logger.warning("Reading the Nightly Run's state failed", exc_info=True)
             response.nightly = None
+        try:
+            response.yahoo = await run_in_threadpool(_yahoo)
+        except Exception:
+            logger.warning("Reading Yahoo's throttle state failed", exc_info=True)
+            response.yahoo = None
     return response

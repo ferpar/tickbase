@@ -16,6 +16,8 @@ on the `tickbase` branch; `alembic/env.py` autogenerates against `metadata`.
 - `nightly_runs` and `nightly_run_symbols`: each Nightly Run and the outcome
   of each sync job it queued (per Instrument and per currency), for
   `/v1/status` and for checking Stale Instruments only weekly.
+- `provider_throttle`: whether Yahoo is throttling Tickbase, one row per
+  provider, shared by the worker and the api (`tickbase.throttle`).
 """
 
 import sqlalchemy as sa
@@ -194,4 +196,19 @@ nightly_run_symbols = sa.Table(
     sa.Column("error", sa.Text),
     sa.Column("finished_at", sa.DateTime(timezone=True)),
     sa.Index("ix_nightly_run_symbols_symbol", "symbol"),
+)
+
+provider_throttle = sa.Table(
+    "provider_throttle",
+    metadata,
+    # `yahoo`. A row exists once the provider has throttled Tickbase.
+    sa.Column("provider", sa.String(16), primary_key=True),
+    # Throttles in a row; 0 once a clean fetch ended the streak.
+    sa.Column("throttles", sa.Integer, nullable=False, server_default="0"),
+    # Syncs don't call the provider before this.
+    sa.Column("paused_until", sa.DateTime(timezone=True)),
+    sa.Column("first_throttled_at", sa.DateTime(timezone=True)),
+    # The latest throttle and its error, kept after a reset.
+    sa.Column("last_throttled_at", sa.DateTime(timezone=True)),
+    sa.Column("last_error", sa.Text),
 )

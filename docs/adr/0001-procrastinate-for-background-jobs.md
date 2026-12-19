@@ -13,6 +13,7 @@ Tickbase loads and refreshes market data in the background (first loads of Track
 - **First loads commit in contiguous chunks**, growing outward from what's stored. Gap detection only looks before the earliest and after the latest bar, so a hole in the middle would go unnoticed.
 - **Restatement is all or nothing.** It fetches the whole range, then replaces it in one transaction. A half-restated series would mix price bases.
 - **Failed jobs retry with exponential backoff** (around 5 attempts).
+- **A throttle is not a failure.** When Yahoo throttles Tickbase, a sync job doesn't retry: it re-queues itself (a new job, same arguments and queueing lock) for the end of a shared pause, and every sync job checks that pause before calling Yahoo (tickbase#27). A retry would spend an attempt, and the last attempt decides whether an unknown Symbol is untracked.
 - **Stalled jobs get re-queued.** A periodic task re-queues jobs left `doing` by a dead worker.
 - **The nightly re-queue is the final safety net.**
 - **`track` fetches inline for the first few Symbols.** procrastinate has no result backend, so `track` fetches those itself and queues the rest. A per-Symbol Postgres advisory lock is taken by both the inline fetch and the job.

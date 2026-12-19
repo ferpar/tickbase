@@ -8,7 +8,9 @@ Ported from AsisTrader (`ticker_service.validate_ticker_with_yfinance` and
 
 Failures are explicit: a call that fails raises `ProviderError`, so a job
 retries it instead of mistaking a failed fetch for "no bars", which would
-mark history as loaded when it isn't.
+mark history as loaded when it isn't. Yahoo throttling Tickbase raises
+`RateLimited`, a `ProviderError` told apart from the rest (`is_rate_limited`)
+so that syncs back off instead of retrying (`tickbase.throttle`).
 """
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ from datetime import date, timedelta
 
 import pandas as pd
 import yfinance as yf
-from yfinance.exceptions import YFPricesMissingError
+from yfinance.exceptions import YFPricesMissingError, YFRateLimitError
 
 from tickbase import finished_bars
 
@@ -36,6 +38,33 @@ _QUOTE_TYPES = {"EQUITY": "stock", "ETF": "etf"}
 
 class ProviderError(Exception):
     """A call to the provider failed. Retrying later may help."""
+
+
+class RateLimited(ProviderError):
+    """Yahoo is throttling Tickbase ("Too Many Requests"). Says nothing about
+    the Symbol: every call fails alike until Yahoo lets up, so the answer is
+    to wait (`tickbase.throttle`), not to retry at once."""
+
+
+def is_rate_limited(exc: BaseException) -> bool:
+    """Whether a failed yfinance call was Yahoo throttling us: yfinance's
+    `YFRateLimitError` (a 429, from history, `.info` and the crumb fetch), a
+    history answer carrying Yahoo's status code 429, or an HTTP error whose
+    response is a 429."""
+    if isinstance(exc, YFRateLimitError):
+        return True
+    if isinstance(exc, YFPricesMissingError) and "status_code = 429" in (exc.debug_info or ""):
+        return True
+    response = getattr(exc, "response", None)
+    return getattr(response, "status_code", None) == 429
+
+
+def _failure(message: str, exc: Exception) -> ProviderError:
+    """The error to raise for a failed call: `RateLimited` when Yahoo is
+    throttling, else `ProviderError`."""
+    if is_rate_limited(exc):
+        return RateLimited(f"{message}: rate limited by Yahoo ({exc})")
+    return ProviderError(f"{message}: {exc}")
 
 
 @dataclass(frozen=True)
@@ -122,7 +151,7 @@ def fetch_facts(symbol: str) -> InstrumentFacts | None:
     try:
         info = yf.Ticker(symbol).info
     except Exception as exc:
-        raise ProviderError(f"facts lookup failed for {symbol}: {exc}") from exc
+        raise _failure(f"facts lookup failed for {symbol}", exc) from exc
     # yfinance answers an unknown Symbol with a near-empty dict.
     if not info or info.get("quoteType") is None:
         return None
@@ -245,10 +274,10 @@ def fetch_history(symbol: str, start: date, end: date) -> History:
         # come through the same exception, carrying the status code: those
         # are failures, not an empty range.
         if "status_code" in (exc.debug_info or ""):
-            raise ProviderError(f"history fetch failed for {symbol}: {exc}") from exc
+            raise _failure(f"history fetch failed for {symbol}", exc) from exc
         return EMPTY_HISTORY
     except Exception as exc:
-        raise ProviderError(f"history fetch failed for {symbol}: {exc}") from exc
+        raise _failure(f"history fetch failed for {symbol}", exc) from exc
     return history_from_frame(df, end)
 
 
@@ -268,7 +297,7 @@ def search(query: str, types: set[str] | None = None, limit: int = 10) -> list[S
             raise_errors=True,
         ).quotes
     except Exception as exc:
-        raise ProviderError(f"search failed for {query!r}: {exc}") from exc
+        raise _failure(f"search failed for {query!r}", exc) from exc
     results = []
     for quote in found:
         kind = instrument_type(quote.get("quoteType"))

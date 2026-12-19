@@ -1,13 +1,13 @@
 """The Nightly Run end to end: the fan-out task, the jobs it queues (run by a
 worker on the in-memory queue) and Postgres (`database` fixture)."""
 
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 import sqlalchemy as sa
 
 from tests.conftest import LAST_SESSION, weekdays
-from tickbase import nightly, sync, tasks, tracking
+from tickbase import nightly, sync, tasks, throttle, tracking
 from tickbase.queue import app as queue_app
 from tickbase.schema import daily_bars, tracked_instruments
 
@@ -265,3 +265,55 @@ async def test_a_symbol_unknown_on_every_attempt_is_untracked(database, yahoo, q
     assert not is_tracked(database, "NOPE")
     run = nightly.report(TUESDAY).last_run
     assert (run.succeeded, run.failed) == (1, 0)  # ended `not_found`
+
+
+def all_sync_jobs(connector):
+    """Instrument and currency sync jobs."""
+    return [
+        job for job in connector.jobs.values()
+        if job["task_name"] in (SYNC_TASK, "tickbase.tasks.sync_currency")
+    ]
+
+
+async def test_a_throttled_night_backs_off_and_resumes_without_failing(
+    database, yahoo, queue_connector, night, worker, throttle_clock
+):
+    load("AAPL", "SAN.MC")
+    night(TUESDAY)
+    yahoo.rate_limited = True
+    calls = yahoo.provider_calls
+    async with queue_app.open_async():
+        await tasks.nightly_sync(timestamp=0)
+        await worker()
+        # The first job met the throttle; the others didn't call Yahoo. Each
+        # re-queued itself for the end of the pause, with all its attempts.
+        assert yahoo.provider_calls == calls + 1
+        state = throttle.current()
+        assert (state.throttles, state.paused_until) == (1, throttle_clock.now + timedelta(minutes=5))
+        waiting = [j for j in all_sync_jobs(queue_connector) if j["status"] == "todo"]
+        assert len(waiting) == 3  # AAPL, SAN.MC and EUR
+        assert {j["scheduled_at"] for j in waiting} == {state.paused_until}
+        assert {j["attempts"] for j in waiting} == {0}
+        assert all(j["args"]["run_id"] for j in waiting)
+        assert not [j for j in all_sync_jobs(queue_connector) if j["status"] == "failed"]
+        run = nightly.report(TUESDAY).last_run
+        assert (run.succeeded, run.failed, run.pending) == (0, 0, 3)
+
+        # Still throttled after the pause: the next one is twice as long.
+        throttle_clock.advance(timedelta(minutes=5))
+        await worker()
+        assert yahoo.provider_calls == calls + 2
+        state = throttle.current()
+        assert (state.throttles, state.paused_until) == (2, throttle_clock.now + timedelta(minutes=10))
+
+        # Yahoo lets up: the jobs resume, and the clean fetches reset the backoff.
+        yahoo.rate_limited = False
+        throttle_clock.advance(timedelta(minutes=10))
+        await worker()
+    assert throttle.current().throttles == 0
+    assert not [j for j in all_sync_jobs(queue_connector) if j["status"] in ("todo", "failed")]
+    for symbol in ("AAPL", "SAN.MC"):
+        assert stored_dates(database, symbol)[-1] == date(2026, 12, 14)
+    run = nightly.report(TUESDAY).last_run
+    assert (run.succeeded, run.failed, run.pending) == (3, 0, 0)
+    assert run.finished_at is not None

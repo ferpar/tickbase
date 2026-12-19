@@ -51,5 +51,9 @@ A Tracked Instrument that has received no new Daily Bars for about 10 trading da
 The nightly refresh, around 05:00 UTC from Tuesday to Saturday: one sync job per Tracked Instrument and per tracked currency fills the gap up to the last finished session.
 _Avoid_: cron, batch
 
+**Throttle**:
+Yahoo refusing Tickbase's requests for a while because there were too many ("Too Many Requests"). It says nothing about the Symbol asked for. While throttled, Tickbase *backs off*: it pauses its Yahoo syncs (5 minutes, doubling with each throttle in a row, up to 2 hours) and resumes them afterwards.
+_Avoid_: rate-limit error, ban
+
 **App**:
 A client application of Tickbase, identified by its key.
