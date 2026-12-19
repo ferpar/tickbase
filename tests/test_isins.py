@@ -225,14 +225,14 @@ def test_the_gap_report_lists_every_instrument_missing_an_isin_or_a_tradingview_
     store("AAPL", exchange="NMS")  # code derived, no ISIN
     store("^VIX", instrument_type="index")  # neither
     store("HSBA.L")  # code derived, no source for LSE
-    store("7203.T")  # neither
+    store("FPH.NZ")  # neither
     backfill(web)
     gaps = {g.symbol: (g.missing_isin, g.missing_tradingview_code) for g in isins.gaps()}
     assert gaps == {
         "AAPL": (True, False),
         "^VIX": (True, True),
         "HSBA.L": (True, False),
-        "7203.T": (True, True),
+        "FPH.NZ": (True, True),
     }
 
 

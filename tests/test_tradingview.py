@@ -27,6 +27,17 @@ SRC = Path(__file__).resolve().parent.parent / "src"
         ("OMV.VI", "VIE:OMV"),
         ("EQNR.OL", "OSL:EQNR"),
         ("ERIC-B.ST", "OMXSTO:ERIC_B"),
+        ("KGH.WA", "GPW:KGH"),
+        ("4YW.F", "FWB:4YW"),
+        ("SND.SG", "SWB:SND"),
+        ("MSFT.TO", "TSX:MSFT"),
+        ("SLV.CN", "CSE:SLV"),
+        ("AMSC.MX", "BMV:AMSC"),
+        ("LINDEINDIA.NS", "NSE:LINDEINDIA"),
+        ("4503.T", "TSE:4503"),
+        ("000660.KS", "KRX:000660"),
+        ("1111.SR", "TADAWUL:1111"),
+        ("0857.HK", "HKEX:857"),  # Hong Kong tickers drop the leading zeros
     ],
 )
 def test_a_yahoo_suffix_maps_to_a_tradingview_prefix(symbol, code):
@@ -91,7 +102,7 @@ def test_indices_come_from_a_hand_kept_table(symbol, code):
         ("^VIX", "CXI"),  # an index not in the table
         ("AAPL", None),  # a US listing without an exchange code
         ("AAPL", "PNK"),  # an exchange code with no prefix (OTC)
-        ("7203.T", "JPX"),  # a suffix with no prefix
+        ("FPH.NZ", "NZE"),  # a suffix with no prefix
         ("EURUSD=X", "CCY"),  # a currency pair
         ("ES=F", "CME"),  # a future
         ("BTC-USD", "CCC"),  # a cryptocurrency

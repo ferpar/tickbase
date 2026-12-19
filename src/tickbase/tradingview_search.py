@@ -33,6 +33,8 @@ from dataclasses import dataclass
 
 import httpx
 
+from tickbase import tradingview
+
 SEARCH_URL = "https://symbol-search.tradingview.com/symbol_search/v3/"
 TIMEOUT_SECONDS = 15
 # TradingView rejects a caller without these (Origin is mandatory, else 403).
@@ -127,7 +129,7 @@ def _norm_currency(code: str | None) -> str | None:
 # Tickbase's instrument_type → the TradingView `type` strings it matches.
 _TICKBASE_TO_TV_TYPE = {
     "stock": {"stock", "dr"},
-    "etf": {"etf"},
+    "etf": {"etf", "fund"},  # TradingView types most ETFs as "fund"
     "mutualfund": {"fund"},
 }
 
@@ -139,9 +141,21 @@ def _type_matches(tv_type: str | None, tickbase_type: str | None) -> bool:
 
 
 def _base(symbol: str) -> str:
-    """The ticker to search for: the Symbol without its Yahoo suffix."""
-    base, dot, _ = symbol.rpartition(".")
-    return base if dot else symbol
+    """The ticker to search for: the Symbol without its Yahoo suffix, and
+    without the leading zeros of a venue whose tickers drop them."""
+    base, dot, suffix = symbol.rpartition(".")
+    if not dot:
+        return symbol
+    if tradingview.SUFFIX_PREFIXES.get(suffix) in tradingview.UNPADDED_PREFIXES:
+        return base.lstrip("0") or base
+    return base
+
+
+def _ticker_key(ticker: str) -> str:
+    """A ticker with its share-class separator and padding dropped, so
+    Yahoo's `INVE-B`, `BA` and `0857` equal TradingView's `INVE_B`, `BA.` and
+    `857`."""
+    return re.sub(r"[^A-Z0-9]", "", ticker.upper()).lstrip("0")
 
 
 def resolve(
@@ -158,9 +172,10 @@ def resolve(
     `exchange_hint` is `tradingview_prefix(symbol, exchange)`; passing it as
     the search's `exchange` narrows to the right venue. When that narrows to
     nothing useful (a wrong hint, or a venue TradingView lists under another
-    source), the search is retried open. A confident match needs a unique
-    surviving hit after country filtering; currency, type and the hint only
-    break ties.
+    source), the search is retried open. The search matches by prefix, so
+    hits whose ticker is the Symbol's own win over the rest. A confident match
+    needs a unique surviving hit after country filtering; currency, type and
+    the hint only break ties.
     """
     text = _base(symbol)
     if not text:
@@ -177,6 +192,11 @@ def resolve(
         cands = candidates(search(client, text))
     if not cands:
         return None
+    # The search matches by prefix ("AMD" also finds AMDL and AMDD on the same
+    # venue), so when some hits are the ticker itself, only those count.
+    exact = [h for h in cands if _ticker_key(h.symbol) == _ticker_key(text)]
+    if exact:
+        cands = exact
 
     want_cur = _norm_currency(currency)
     want_type = instrument_type

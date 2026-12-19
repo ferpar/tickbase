@@ -129,3 +129,54 @@ def test_resolve_finds_a_us_adr_when_the_home_venue_hint_is_wrong(web):
     code, isin = resolve(web, "SAN", "US", "USD", "stock", "BME")
     assert code == "NYSE:SAN"
     assert isin == "US05964H1059"
+
+def test_resolve_prefers_the_exact_ticker_over_prefix_matches(web):
+    # The search matches by prefix: "AMD" also returns other NASDAQ stocks and
+    # funds. Only AMD itself counts, so the match is no longer a tie.
+    web.tv["AMD"] = [
+        FakeWeb._tv_hit("AMD", "NASDAQ", "US", "USD", "stock", "US0079031078"),
+        FakeWeb._tv_hit("DOX", "NASDAQ", "US", "USD", "stock", "GB0022569080"),
+        FakeWeb._tv_hit("AMDL", "NASDAQ", "US", "USD", "fund", "US38747R7513"),
+    ]
+    assert resolve(web, "AMD", "US", "USD", "stock", "NASDAQ") == ("NASDAQ:AMD", "US0079031078")
+
+
+@pytest.mark.parametrize(
+    "symbol, tv_symbol, source, country, currency",
+    [
+        ("BA.L", "BA.", "LSE", "GB", "GBX"),  # TradingView's trailing dot
+        ("INVE-B.ST", "INVE_B", "OMXSTO", "SE", "SEK"),  # share-class separator
+        ("0857.HK", "857", "HKEX", "HK", "HKD"),  # Hong Kong drops leading zeros
+    ],
+)
+def test_the_exact_ticker_ignores_separators_and_padding(web, symbol, tv_symbol, source, country, currency):
+    text = tradingview_search._base(symbol)
+    web.tv[text] = [
+        FakeWeb._tv_hit(tv_symbol, source, country, currency, "stock", "XX0000000001"),
+        FakeWeb._tv_hit(tv_symbol + "X", source, country, currency, "stock", "XX0000000002"),
+    ]
+    code, isin = resolve(web, symbol, country, currency, "stock", source)
+    assert code == f"{source}:{tv_symbol}"
+    assert isin == "XX0000000001"
+
+
+def test_hong_kong_is_searched_without_leading_zeros():
+    assert tradingview_search._base("0857.HK") == "857"
+    assert tradingview_search._base("000660.KS") == "000660"
+
+
+def test_without_an_exact_ticker_the_old_tie_rule_still_refuses(web):
+    # Two prefix-only hits that score alike: still ambiguous.
+    web.tv["BITC"] = [
+        FakeWeb._tv_hit("BITC_XAMS", "EURONEXT", "NL", "EUR", "fund", "GB00BLD4ZL17"),
+        FakeWeb._tv_hit("BITC-XAMS", "EURONEXT", "NL", "EUR", "fund", "GB00BLD4ZL17"),
+    ]
+    assert resolve(web, "BITC.AS", "NL", "EUR", "etf", "EURONEXT") is None
+
+
+def test_an_etf_matches_tradingviews_fund_type(web):
+    web.tv["G2X"] = [
+        FakeWeb._tv_hit("G2X", "XETR", "DE", "EUR", "fund", "IE00BQQP9F84"),
+        FakeWeb._tv_hit("G2XJ", "XETR", "DE", "EUR", "fund", "IE00BQQP9G91"),
+    ]
+    assert resolve(web, "G2X.DE", "DE", "EUR", "etf", "XETR") == ("XETR:G2X", "IE00BQQP9F84")

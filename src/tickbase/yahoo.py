@@ -101,13 +101,19 @@ def instrument_type(quote_type: str | None) -> str | None:
     return _QUOTE_TYPES.get(quote_type.upper(), quote_type.lower())
 
 
+# Yahoo market prefixes that aren't the venue's ISO country code: `dr_market`
+# is Germany's regional exchanges (Frankfurt, Munich, Stuttgart...) and
+# `sr_market` is Saudi Arabia (Tadawul).
+_MARKET_COUNTRIES = {"dr": "DE", "sr": "SA"}
+
+
 def listing_country(market: str | None) -> str | None:
     """The listing venue's country from yfinance's `info["market"]`
     ("es_market" → "ES"). `info["country"]` is the company's domicile (ASML
     on Nasdaq says Netherlands) and must not be used."""
     prefix, _, suffix = (market or "").partition("_")
     if suffix == "market" and len(prefix) == 2 and prefix.isalpha():
-        return prefix.upper()
+        return _MARKET_COUNTRIES.get(prefix, prefix.upper())
     return None
 
 

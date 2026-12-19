@@ -33,7 +33,31 @@ SUFFIX_PREFIXES = {
     "VI": "VIE",
     "OL": "OSL",
     "ST": "OMXSTO",
+    "CO": "OMXCOP",
+    "HE": "OMXHEX",
+    "WA": "GPW",
+    "MU": "MUN",
+    "SG": "SWB",  # Stuttgart
+    "DU": "DUS",
+    "HM": "HAM",
+    "TO": "TSX",
+    "V": "TSXV",
+    "CN": "CSE",  # Canadian Securities Exchange
+    "MX": "BMV",
+    "NS": "NSE",
+    "BO": "BSE",
+    "T": "TSE",
+    "KS": "KRX",
+    "JK": "IDX",
+    "HK": "HKEX",
+    "SS": "SSE",
+    "SZ": "SZSE",
+    "SR": "TADAWUL",
 }
+
+# TradingView prefixes whose tickers drop the leading zeros Yahoo keeps
+# (`0857.HK` → `HKEX:857`).
+UNPADDED_PREFIXES = {"HKEX"}
 
 # Yahoo exchange code of a US listing (no suffix) → TradingView prefix.
 US_EXCHANGE_PREFIXES = {
@@ -101,6 +125,8 @@ def tradingview_code(symbol: str, exchange: str | None) -> str | None:
         base = symbol
     if prefix is None or not base:
         return None
+    if prefix in UNPADDED_PREFIXES:
+        base = base.lstrip("0") or base
     if "-" in base:
         separator = SHARE_CLASS_SEPARATORS.get(prefix)
         if separator is None:
