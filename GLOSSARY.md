@@ -20,7 +20,7 @@ One *finished* session's prices for an Instrument: open, high, low, raw close, a
 _Avoid_: candle, row
 
 **Quote**:
-The latest price of an Instrument, possibly mid-session. It is never stored.
+The latest price of an Instrument, possibly mid-session, with the time it was taken. Tickbase keeps each Tracked Instrument's latest Quote, refreshed hourly on weekdays, and serves only the one it keeps.
 _Avoid_: live price, current price
 
 **Split**:
