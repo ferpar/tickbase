@@ -49,7 +49,7 @@ class QuotesResponse(BaseModel):
 async def post_quotes(body: QuotesRequest, caller: CurrentApp) -> QuotesResponse:
     """The stored Quote of each Symbol (ADR 0003): never fetched while the
     request waits. A Symbol that needs one (no stored Quote yet, or an
-    untracked one last checked over an hour ago) gets a one-off refresh
+    untracked one last checked an hour or more ago) gets a one-off refresh
     queued, once per Symbol however often it is asked for. Async route: jobs
     are deferred on the event loop, the read runs in a thread."""
     found = await asyncio.to_thread(lookup, body.symbols)

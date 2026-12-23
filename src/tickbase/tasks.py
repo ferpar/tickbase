@@ -265,7 +265,9 @@ async def refresh_quotes(timestamp: int | None = None) -> str:
 
     While Yahoo is throttling Tickbase it stops (the Quotes not refreshed
     keep their stored ones) and re-queues itself for the end of the pause;
-    the hourly runs due meanwhile find it waiting and add nothing."""
+    the hourly runs due meanwhile find it waiting and add nothing. No
+    retries: a Symbol whose fetch fails keeps its stored Quote and the next
+    hourly run tries again."""
     try:
         report = await asyncio.to_thread(quotes.refresh_tracked)
     except throttle.Throttled as exc:
@@ -296,15 +298,18 @@ def quote_queueing_lock_for(symbol: str) -> str:
     return f"refresh_quote:{symbol}"
 
 
-@app.task(retry=DEFAULT_RETRY, priority=QUOTES_PRIORITY)
-async def refresh_quote(symbol: str) -> str:
+@app.task(retry=DEFAULT_RETRY, priority=QUOTES_PRIORITY, pass_context=True)
+async def refresh_quote(context: JobContext, symbol: str) -> str:
     """A one-off refresh of one requested Symbol's Quote, queued by
     `/v1/quotes` for a Symbol that `quotes.needs_refresh`, with a per-Symbol
     queueing lock. Fetches only if the Symbol still needs it when the job
-    runs. A failed fetch retries (`DEFAULT_RETRY`); while Yahoo is throttling
-    Tickbase it re-queues itself for the end of the pause instead."""
+    runs. A failed fetch (or a new Symbol's first answer without a price)
+    retries (`DEFAULT_RETRY`); the last attempt records the check, so a
+    Symbol Yahoo keeps failing on isn't queued again on every request. While
+    Yahoo is throttling Tickbase it re-queues itself for the end of the pause
+    instead, with all its attempts."""
     try:
-        return await asyncio.to_thread(quotes.refresh_if_needed, symbol)
+        return await asyncio.to_thread(quotes.refresh_if_needed, symbol, is_last_attempt(context.job))
     except throttle.Throttled as exc:
         requeued = await queue_quote_refresh(symbol, at=exc.until)
         logger.info(

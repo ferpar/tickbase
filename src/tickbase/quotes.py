@@ -21,9 +21,16 @@ keeps each Symbol's latest Quote; `/v1/quotes` answers from it (`lookup`).
 - **Storing**: a price replaces the stored price, currency and `as_of`; an
   answer without a price only moves `checked_at`, so a Quote once stored
   stays (with its time) until a newer price replaces it. A failed fetch
-  writes nothing.
+  writes nothing, except on a one-off refresh's last attempt, which records
+  the check (so a Symbol Yahoo keeps failing on is retried hourly, not on
+  every request). A Symbol's first answer without a price is retried like a
+  failure (yfinance reports some failed lookups as an unknown Symbol), so a
+  new Symbol reads `no_price` only once its retries agree. Only a price
+  resets the throttle's backoff, for the same reason.
 - **Currency**: the Instrument's stored facts' currency, else the one stored
   with its Quote, else Yahoo's `fast_info` (`yahoo.fetch_currency`).
+- A Symbol longer than any Yahoo Symbol (`SYMBOL`) is `no_price`, never
+  stored or fetched.
 """
 
 from __future__ import annotations
@@ -39,7 +46,7 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert
 
 from tickbase import db, throttle, yahoo
-from tickbase.schema import instruments, quotes, tracked_instruments
+from tickbase.schema import SYMBOL, instruments, quotes, tracked_instruments
 from tickbase.symbols import normalize_symbols
 
 logger = logging.getLogger(__name__)
@@ -130,18 +137,21 @@ def lookup(symbols: Sequence[str]) -> Lookup:
     wanted = normalize_symbols(list(symbols))
     if not wanted:
         return Lookup(results={}, to_refresh=[])
-    stored, tracked = _load(wanted)
+    storable = [s for s in wanted if len(s) <= SYMBOL.length]
+    stored, tracked = _load(storable) if storable else ({}, set())
     at = now()
     results: dict[str, QuoteResult] = {}
     for symbol in wanted:
         row = stored.get(symbol)
-        if row is None:
+        if len(symbol) > SYMBOL.length:
+            results[symbol] = QuoteError("no_price")
+        elif row is None:
             results[symbol] = QuoteError("pending")
         elif row.price is None or row.as_of is None:
             results[symbol] = QuoteError("no_price")
         else:
             results[symbol] = Quote(price=row.price, currency=row.currency, as_of=row.as_of.astimezone(timezone.utc))
-    to_refresh = [s for s in wanted if needs_refresh(stored.get(s), s in tracked, at)]
+    to_refresh = [s for s in storable if needs_refresh(stored.get(s), s in tracked, at)]
     return Lookup(results=results, to_refresh=to_refresh)
 
 
@@ -155,7 +165,7 @@ class RefreshReport:
     unpriced: int = 0
     # Symbol → error, for fetches that failed (not throttles); their stored
     # Quotes are kept.
-    failed: dict[str, str] = field(default_factory=dict)
+    failed: dict[str, yahoo.ProviderError] = field(default_factory=dict)
 
 
 def _fetch_one(symbol: str) -> float | None | yahoo.ProviderError:
@@ -246,13 +256,14 @@ def refresh(symbols: Sequence[str]) -> RefreshReport:
             report.priced += len(prices)
             report.unpriced += len(unpriced)
             errors = {s: r for s, r in fetched.items() if isinstance(r, yahoo.ProviderError)}
+            for symbol, error in errors.items():
+                if not isinstance(error, yahoo.RateLimited):
+                    logger.warning("Quote refresh failed for %s: %s", symbol, error)
+                    report.failed[symbol] = error
             throttled = next((e for e in errors.values() if isinstance(e, yahoo.RateLimited)), None)
             if throttled is not None:
                 raise throttled
-        for symbol, error in errors.items():
-            logger.warning("Quote refresh failed for %s: %s", symbol, error)
-            report.failed[symbol] = str(error)
-        if prices or unpriced:
+        if prices:
             throttle.clear()
     return report
 
@@ -269,19 +280,34 @@ def refresh_tracked() -> RefreshReport:
     return refresh(tracked_symbols())
 
 
-RefreshOutcome = Literal["priced", "no_price", "fresh"]
+RefreshOutcome = Literal["priced", "no_price", "not_needed"]
 
 
-def refresh_if_needed(symbol: str) -> RefreshOutcome:
+def refresh_if_needed(symbol: str, last_attempt: bool = True) -> RefreshOutcome:
     """A one-off refresh of one requested Symbol: fetched only if it still
     `needs_refresh` (the hourly refresh, or another one-off, may have
     refreshed it since it was queued; ADR 0001: a job works out its own
-    work). Raises `yahoo.ProviderError` if the fetch failed, so the job
-    retries, and `throttle.Throttled` while throttled."""
+    work). Raises `throttle.Throttled` while throttled.
+
+    A failed fetch, or a new Symbol's first answer without a price, raises
+    `yahoo.ProviderError` so the job retries; on the `last_attempt` it is
+    recorded as checked instead (keeping any stored price), so the Symbol is
+    fetched again an hour later at most."""
     stored, tracked = _load([symbol])
-    if not needs_refresh(stored.get(symbol), symbol in tracked, now()):
-        return "fresh"
-    report = refresh([symbol])
-    if symbol in report.failed:
-        raise yahoo.ProviderError(report.failed[symbol])
-    return "priced" if report.priced else "no_price"
+    row = stored.get(symbol)
+    if not needs_refresh(row, symbol in tracked, now()):
+        return "not_needed"
+    with throttle.guard():
+        result = _fetch_one(symbol)
+        if isinstance(result, yahoo.RateLimited):
+            raise result
+    if isinstance(result, float):
+        _store({symbol: result}, [], _currencies([symbol]), now())
+        throttle.clear()
+        return "priced"
+    if last_attempt or (result is None and row is not None):
+        _store({}, [symbol], {}, now())
+        return "no_price"
+    if result is None:
+        raise yahoo.ProviderError(f"Yahoo has no price for {symbol} yet")
+    raise result

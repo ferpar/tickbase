@@ -241,34 +241,57 @@ async def test_a_throttled_hourly_refresh_requeues_itself_for_the_end_of_the_pau
 
 
 @pytest.mark.usefixtures("database")
-async def test_a_throttled_one_off_refresh_requeues_itself(database, yahoo, quote_clock, throttle_clock, queue_connector):
+async def test_a_throttled_one_off_refresh_requeues_itself(
+    database, yahoo, quote_clock, throttle_clock, queue_connector, worker
+):
     yahoo.rate_limited = True
     async with queue_app.open_async():
-        assert await tasks.refresh_quote(symbol="AAPL") == tasks.THROTTLED
+        assert await tasks.queue_quote_refresh("AAPL")
+        await worker()
+    (done,) = jobs(queue_connector, REFRESH_TASK, "succeeded")
     (waiting,) = jobs(queue_connector, REFRESH_TASK, "todo")
     assert (waiting["args"], waiting["scheduled_at"]) == ({"symbol": "AAPL"}, throttle.current().paused_until)
-    assert waiting["queueing_lock"] == "refresh_quote:AAPL"
+    assert (waiting["queueing_lock"], waiting["attempts"]) == ("refresh_quote:AAPL", 0)
+    assert rows(database) == {}
 
 
 @pytest.mark.usefixtures("database")
-async def test_a_one_off_refresh_fetches_only_what_still_needs_it(database, yahoo, quote_clock, queue_connector):
+def test_a_one_off_refresh_fetches_only_what_still_needs_it(database, yahoo, quote_clock):
     tracking.record(["AAPL"], [], SINCE)
     quotes.refresh(["AAPL"])  # the hourly refresh got there first
     calls = yahoo.provider_calls
-    async with queue_app.open_async():
-        assert await tasks.refresh_quote(symbol="AAPL") == "fresh"
-        assert yahoo.provider_calls == calls
-        assert await tasks.refresh_quote(symbol="SAN.MC") == "priced"
-        assert await tasks.refresh_quote(symbol="NOPE") == "no_price"
+    assert quotes.refresh_if_needed("AAPL") == "not_needed"
+    assert yahoo.provider_calls == calls
+    assert quotes.refresh_if_needed("SAN.MC", last_attempt=False) == "priced"
 
 
 @pytest.mark.usefixtures("database")
-async def test_a_failed_one_off_refresh_raises_so_the_job_retries(database, yahoo, quote_clock, queue_connector):
+def test_a_new_symbols_first_answer_without_a_price_is_retried_until_the_last_attempt(database, yahoo, quote_clock):
+    # yfinance reports some failed lookups as an unknown Symbol, so one
+    # empty answer isn't taken for "no price".
+    with pytest.raises(yahoo_module.ProviderError):
+        quotes.refresh_if_needed("NOPE", last_attempt=False)
+    assert rows(database) == {}
+    assert quotes.refresh_if_needed("NOPE", last_attempt=True) == "no_price"
+    assert rows(database)["NOPE"].checked_at == quote_clock.now
+
+
+@pytest.mark.usefixtures("database")
+async def test_a_symbol_yahoo_keeps_failing_on_is_recorded_once_its_retries_are_spent(
+    database, yahoo, quote_clock, queue_connector, worker
+):
     yahoo.quote_errors["AAPL"] = ConnectionError("yahoo down")
     async with queue_app.open_async():
-        with pytest.raises(yahoo_module.ProviderError):
-            await tasks.refresh_quote(symbol="AAPL")
-    assert rows(database) == {}
+        assert await tasks.queue_quote_refresh("AAPL")
+        for _ in range(tasks.DEFAULT_RETRY.max_attempts + 1):
+            await worker()
+    (job,) = jobs(queue_connector, REFRESH_TASK)
+    assert job["status"] == "succeeded"
+    assert len(yahoo.quote_calls) == tasks.DEFAULT_RETRY.max_attempts + 1
+    row = rows(database)["AAPL"]
+    assert (row.price, row.checked_at) == (None, quote_clock.now)
+    # Asked for again within the hour, it isn't queued again.
+    assert quotes.lookup(["AAPL"]).to_refresh == []
 
 
 def test_api_startup_queues_one_full_refresh(queue_connector):
@@ -361,13 +384,25 @@ async def test_mistyped_symbols_are_checked_at_most_once_an_hour_while_asked(
             return response.json()
 
         await ask_async("AAPL", "NOPE")
-        await worker()
+        while jobs(queue_connector, REFRESH_TASK, "todo"):  # its retries
+            await worker()
         assert (await ask_async("NOPE"))["errors"] == {"NOPE": {"error": "no_price"}}
         assert len(jobs(queue_connector, REFRESH_TASK)) == 1  # not again within the hour
-        assert yahoo.quote_calls == ["AAPL", "NOPE"]
+        nope_calls = yahoo.quote_calls.count("NOPE")
+        assert nope_calls == tasks.DEFAULT_RETRY.max_attempts + 1
 
         quote_clock.advance(HOUR)
         await ask_async("AAPL", "NOPE")
         # The tracked Symbol is the hourly refresh's; the untracked one is
         # checked again.
         assert [j["args"]["symbol"] for j in jobs(queue_connector, REFRESH_TASK)] == ["NOPE", "NOPE"]
+        # Now that it has a row, one answer without a price is enough.
+        await worker()
+        assert yahoo.quote_calls.count("NOPE") == nope_calls + 1
+
+
+@pytest.mark.usefixtures("database")
+def test_a_symbol_longer_than_any_yahoo_symbol_is_never_stored_or_queued(client, auth_headers, queue_connector):
+    too_long = "X" * 33
+    assert ask(client, auth_headers, too_long)["errors"] == {too_long: {"error": "no_price"}}
+    assert jobs(queue_connector, REFRESH_TASK) == []
