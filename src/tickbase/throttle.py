@@ -169,7 +169,7 @@ def clear(provider: str = YAHOO) -> None:
 
 @contextmanager
 def guard() -> Iterator[None]:
-    """Around a sync's Yahoo calls: raises `Throttled` without entering while
+    """Around a sync's (or a Quote refresh's) Yahoo calls: raises `Throttled` without entering while
     Yahoo fetches are paused, and turns a throttle met inside
     (`yahoo.RateLimited`) into a recorded one and `Throttled`. Resetting is
     the caller's (`clear`), since only it knows whether it fetched."""

@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from tickbase import __version__
+from tickbase import __version__, tasks
 from tickbase.api import bars, fx, instruments, quotes, splits, status
 from tickbase.auth import configured_apps
 from tickbase.config import get_settings
@@ -24,7 +24,22 @@ async def lifespan(_: FastAPI):
     else:
         logger.info("Accepting keys for apps: %s", ", ".join(sorted(apps.values())))
     async with queue_app.open_async():
+        await _queue_first_quote_refresh()
         yield
+
+
+async def _queue_first_quote_refresh() -> None:
+    """Refresh every Tracked Instrument's Quote now rather than at the next
+    hourly run (`tasks.refresh_quotes`), so a deploy (the first one with
+    stored Quotes, ADR 0003, or one after the worker was down) doesn't leave
+    Apps' Quotes unpriced or old for up to an hour. One refresh at most waits
+    (its queueing lock), and it backs off like any Yahoo job."""
+    try:
+        queued = await tasks.queue_quotes_refresh()
+    except Exception:
+        logger.exception("Couldn't queue the startup Quote refresh; the hourly one will run")
+        return
+    logger.info("Startup Quote refresh %s", "queued" if queued else "already waiting")
 
 
 def create_app(docs_enabled: bool) -> FastAPI:

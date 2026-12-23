@@ -12,37 +12,37 @@ def test_quotes_rejects_an_unknown_key(client, yahoo):
         "/v1/quotes", json={"symbols": ["AAPL"]}, headers={"X-App-Key": "wrong"}
     )
     assert response.status_code == 401
-    assert yahoo.download_calls == []
+    assert yahoo.provider_calls == 0
 
 
+@pytest.mark.usefixtures("database")
 def test_every_configured_app_is_accepted(client, yahoo):
     for key in TEST_KEYS.values():
         response = client.post("/v1/quotes", json={"symbols": ["AAPL"]}, headers={"X-App-Key": key})
         assert response.status_code == 200
 
 
-def test_quotes_contract(client, yahoo, auth_headers):
+@pytest.mark.usefixtures("database")
+def test_quotes_contract(client, yahoo, auth_headers, quote_clock):
+    # What AsisTrader reads: quotes.{SYM}.price and .currency; `as_of` was
+    # added beside them (ADR 0003). Anything not in `quotes` is unpriced.
+    from tickbase import quotes
+
+    quotes.refresh(["SAN.MC", "^GSPC", "NOPE"])
     response = client.post(
         "/v1/quotes",
-        json={"symbols": ["san.mc", "^GSPC", "NOPE", "SAN.MC"]},
+        json={"symbols": ["san.mc", "^GSPC", "NOPE", "SAN.MC", "NEW"]},
         headers=auth_headers,
     )
     assert response.status_code == 200
+    as_of = quote_clock.now.strftime("%Y-%m-%dT%H:%M:%SZ")
     assert response.json() == {
         "quotes": {
-            "SAN.MC": {"price": 4.512, "currency": "EUR"},
-            "^GSPC": {"price": 6050.25, "currency": "USD"},
+            "SAN.MC": {"price": 4.512, "currency": "EUR", "as_of": as_of},
+            "^GSPC": {"price": 6050.25, "currency": "USD", "as_of": as_of},
         },
-        "errors": {"NOPE": {"error": "no_price"}},
+        "errors": {"NOPE": {"error": "no_price"}, "NEW": {"error": "pending"}},
     }
-
-
-def test_repeat_quote_request_is_served_from_cache(client, yahoo, auth_headers):
-    body = {"symbols": ["AAPL", "SAN.MC"]}
-    first = client.post("/v1/quotes", json=body, headers=auth_headers).json()
-    second = client.post("/v1/quotes", json=body, headers=auth_headers).json()
-    assert first == second
-    assert len(yahoo.download_calls) == 1
 
 
 def test_quotes_validates_body(client, yahoo, auth_headers):
@@ -54,7 +54,7 @@ def test_quotes_validates_body(client, yahoo, auth_headers):
 def test_empty_symbol_list(client, yahoo, auth_headers):
     response = client.post("/v1/quotes", json={"symbols": []}, headers=auth_headers)
     assert response.json() == {"quotes": {}, "errors": {}}
-    assert yahoo.download_calls == []
+    assert yahoo.provider_calls == 0
 
 
 def test_status_is_open_and_reports_queue(client):

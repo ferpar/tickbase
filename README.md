@@ -8,30 +8,33 @@ Everything is under `/v1`, over HTTPS at Tickbase's domain (see [Deploying](#dep
 
 ### `POST /v1/quotes`
 
-The latest Quote for each Symbol. Quotes come live from Yahoo, are cached in-process for 60 seconds, and are never stored.
+The latest Quote for each Symbol, with the time it was taken. Answered instantly from what Tickbase stores, never from Yahoo while the request waits ([ADR 0003](docs/adr/0003-quotes-are-stored-and-refreshed-hourly.md)): every Tracked Instrument's Quote is refreshed [every hour on weekdays](#quotes), so a Quote is usually under an hour old.
 
 ```http
 POST /v1/quotes
 X-App-Key: <key>
 Content-Type: application/json
 
-{"symbols": ["SAN.MC", "^GSPC", "NOPE"]}
+{"symbols": ["SAN.MC", "^GSPC", "NOPE", "NEWCO.L"]}
 ```
 
 ```json
 {
   "quotes": {
-    "SAN.MC": {"price": 4.512, "currency": "EUR"},
-    "^GSPC": {"price": 6050.25, "currency": "USD"}
+    "SAN.MC": {"price": 4.512, "currency": "EUR", "as_of": "2026-12-14T09:50:03Z"},
+    "^GSPC": {"price": 6050.25, "currency": "USD", "as_of": "2026-12-14T09:50:03Z"}
   },
   "errors": {
-    "NOPE": {"error": "no_price"}
+    "NOPE": {"error": "no_price"},
+    "NEWCO.L": {"error": "pending"}
   }
 }
 ```
 
 - Symbols are upper-cased and deduplicated; each appears in exactly one of `quotes` or `errors`.
-- `error` is `no_price` (Yahoo has no price: unknown, delisted, or not traded yet) or `fetch_failed` (the call to Yahoo failed; retrying may help). Errors are not cached.
+- `as_of`: when Tickbase took the Quote from Yahoo (ISO 8601, UTC). Outside its session a Symbol's latest price is its close.
+- `error` is `no_price` (Yahoo had no price when last asked: unknown, delisted, or not traded yet) or `pending` (no Quote is stored yet: a refresh of it is queued, so ask again in a few seconds).
+- A Symbol with no stored Quote, tracked or not, gets a one-off refresh, queued once however often it is asked for. A Symbol nothing tracks isn't in the hourly refresh: it is refreshed when asked for, at most once an hour (so a mistyped Symbol costs one Yahoo call an hour, and only while an App keeps asking).
 - `currency` can be `null` if Yahoo's metadata lookup failed.
 - At most 500 Symbols per request (`422` beyond that).
 
@@ -226,6 +229,19 @@ With a valid App key (`X-App-Key`) it adds the [Nightly Run](#nightly-run)'s sta
 - `stale`: the Stale Instruments.
 - `failed_currencies`: like `failed`, for tracked currencies.
 - `yahoo`: whether Tickbase is backing off because Yahoo throttled it (see [Nightly Run](#nightly-run)). `backing_off` while Yahoo fetches are paused, until `paused_until`; `throttles` in a row (0 once a clean fetch reset the backoff), since `first_throttled_at`; the latest throttle ever seen (`last_throttled_at`, `last_error`) stays for the record. Backing off leaves `status` `ok`. `null` if it couldn't be read.
+
+## Quotes
+
+The worker's periodic task `refresh_quotes` refreshes every Tracked Instrument's Quote at **minute 50 of every hour, Monday to Friday (UTC)**, all day: there is no exchange calendar, and outside its session a Symbol's latest price is its close. It fetches in chunks of 30 Symbols and stores each Quote with the time it was taken; a Symbol Yahoo answers without a price keeps the Quote it had (with its older `as_of`), and so does one whose fetch fails. About 30 s an hour for a few hundred Symbols.
+
+- **Alongside the Nightly Run.** The worker runs one job at a time, and Quote refreshes go ahead of waiting sync jobs (a higher priority), so a refresh due during the Nightly Run starts after the job running then, not after the whole night. Two refreshes never run at once and at most one waits.
+- **When Yahoo throttles**, a refresh backs off like the sync jobs: it stops (the Quotes it didn't reach keep theirs) and re-queues itself for the end of the pause; the hourly runs due meanwhile add nothing.
+- **First Quotes.** A Symbol asked for with no stored Quote is answered `pending` and a one-off `refresh_quote` of it is queued, so its first Quote follows within seconds.
+- **After a deploy** the api queues one full refresh at startup, so Quotes don't wait for the next hourly run. To refresh by hand (e.g. after the worker was down):
+
+  ```bash
+  docker exec <tickbase-worker container> procrastinate --app=tickbase.queue.app defer tickbase.tasks.refresh_quotes
+  ```
 
 ## Nightly Run
 

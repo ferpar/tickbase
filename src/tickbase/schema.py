@@ -18,6 +18,8 @@ on the `tickbase` branch; `alembic/env.py` autogenerates against `metadata`.
   `/v1/status` and for checking Stale Instruments only weekly.
 - `provider_throttle`: whether Yahoo is throttling Tickbase, one row per
   provider, shared by the worker and the api (`tickbase.throttle`).
+- `quotes`: the latest Quote of each Symbol Tickbase refreshed, which
+  `/v1/quotes` serves (`tickbase.quotes`, ADR 0003).
 """
 
 import sqlalchemy as sa
@@ -213,4 +215,21 @@ provider_throttle = sa.Table(
     # The latest throttle and its error, kept after a reset.
     sa.Column("last_throttled_at", sa.DateTime(timezone=True)),
     sa.Column("last_error", sa.Text),
+)
+
+quotes = sa.Table(
+    "quotes",
+    metadata,
+    # No foreign key: any Symbol an App asks a Quote for gets a row, facts or
+    # not (an untracked or mistyped one too, so it isn't fetched again on
+    # every request).
+    sa.Column("symbol", SYMBOL, primary_key=True),
+    # The latest price Yahoo gave (raw, like `daily_bars.close`); null while
+    # Yahoo has never priced it. A refresh without a price keeps the old one.
+    sa.Column("price", sa.Double),
+    sa.Column("currency", sa.String(8)),
+    # When `price` was taken (UTC); null with it.
+    sa.Column("as_of", sa.DateTime(timezone=True)),
+    # The latest refresh that got an answer from Yahoo for it, priced or not.
+    sa.Column("checked_at", sa.DateTime(timezone=True), nullable=False),
 )

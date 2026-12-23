@@ -1,7 +1,8 @@
 """Background tasks run by the worker: `sync_instrument`, the per-Symbol
 history load that `track` and the Nightly Run queue; `sync_currency`, the
 same for a tracked currency's FX Rates; `nightly_sync`, the Nightly Run's
-fan-out; and queue maintenance. Also `track_and_load`, what `track` does
+fan-out; `refresh_quotes` and `refresh_quote`, the hourly and one-off Quote
+refreshes; and queue maintenance. Also `track_and_load`, what `track` does
 (record, load the first few inline, queue the rest), shared by the api and
 the seed command.
 """
@@ -18,7 +19,7 @@ from procrastinate import JobContext
 from procrastinate.exceptions import AlreadyEnqueued
 from procrastinate.jobs import Job
 
-from tickbase import finished_bars, fx, identifiers, nightly, sync, throttle, tracking
+from tickbase import finished_bars, fx, identifiers, nightly, quotes, sync, throttle, tracking
 from tickbase.queue import DEFAULT_RETRY, app
 
 logger = logging.getLogger(__name__)
@@ -237,6 +238,97 @@ async def nightly_sync(timestamp: int | None = None) -> int:
         plan.run_id, len(queued), len(queued_currencies), already_queued, plan.stale_skipped,
     )
     return len(queued) + len(queued_currencies)
+
+
+# --- quotes -----------------------------------------------------------------
+
+
+# Minute 50 of every hour, Monday to Friday (UTC): all day, with no exchange
+# calendar (outside its session a Symbol's latest price is its close; ADR
+# 0003). Away from the Nightly Run's fan-out at 05:00 and the identifier run
+# at 05:30, and the 04:50 run is done before the Nightly Run starts.
+QUOTES_CRON = "50 * * * 1-5"
+# Quote refreshes run before waiting sync jobs (default priority 0), so the
+# Nightly Run's hundreds of jobs don't hold back the hourly refresh or a new
+# Symbol's first Quote. The worker runs one job at a time, so they never run
+# alongside a sync.
+QUOTES_PRIORITY = 10
+
+
+@app.periodic(cron=QUOTES_CRON)
+@app.task(queueing_lock="refresh_quotes", lock="refresh_quotes", priority=QUOTES_PRIORITY)
+async def refresh_quotes(timestamp: int | None = None) -> str:
+    """The hourly Quote refresh: every Tracked Instrument's Quote, stored
+    with the time it was taken (`quotes.refresh_tracked`). Also deferrable by
+    hand (README). The queueing lock keeps one waiting at most and the lock
+    keeps two from running at once.
+
+    While Yahoo is throttling Tickbase it stops (the Quotes not refreshed
+    keep their stored ones) and re-queues itself for the end of the pause;
+    the hourly runs due meanwhile find it waiting and add nothing. No
+    retries: a Symbol whose fetch fails keeps its stored Quote and the next
+    hourly run tries again."""
+    try:
+        report = await asyncio.to_thread(quotes.refresh_tracked)
+    except throttle.Throttled as exc:
+        requeued = await queue_quotes_refresh(at=exc.until)
+        logger.info(
+            "Quote refresh: Yahoo fetches paused until %s; %s", exc.until.isoformat(),
+            "re-queued for then" if requeued else "a refresh is already waiting",
+        )
+        return THROTTLED
+    logger.info(
+        "Quote refresh: %d priced, %d without a price, %d failed",
+        report.priced, report.unpriced, len(report.failed),
+    )
+    return "refreshed"
+
+
+async def queue_quotes_refresh(at: datetime | None = None) -> bool:
+    """Queue the full Quote refresh (to run from `at`, if given), unless one
+    is already waiting. Returns whether it was queued."""
+    try:
+        await refresh_quotes.configure(schedule_at=at).defer_async()
+    except AlreadyEnqueued:
+        return False
+    return True
+
+
+def quote_queueing_lock_for(symbol: str) -> str:
+    return f"refresh_quote:{symbol}"
+
+
+@app.task(retry=DEFAULT_RETRY, priority=QUOTES_PRIORITY, pass_context=True)
+async def refresh_quote(context: JobContext, symbol: str) -> str:
+    """A one-off refresh of one requested Symbol's Quote, queued by
+    `/v1/quotes` for a Symbol that `quotes.needs_refresh`, with a per-Symbol
+    queueing lock. Fetches only if the Symbol still needs it when the job
+    runs. A failed fetch (or a new Symbol's first answer without a price)
+    retries (`DEFAULT_RETRY`); the last attempt records the check, so a
+    Symbol Yahoo keeps failing on isn't queued again on every request. While
+    Yahoo is throttling Tickbase it re-queues itself for the end of the pause
+    instead, with all its attempts."""
+    try:
+        return await asyncio.to_thread(quotes.refresh_if_needed, symbol, is_last_attempt(context.job))
+    except throttle.Throttled as exc:
+        requeued = await queue_quote_refresh(symbol, at=exc.until)
+        logger.info(
+            "Quote of %s: Yahoo fetches paused until %s; %s", symbol, exc.until.isoformat(),
+            "re-queued for then" if requeued else "a refresh of it is already waiting",
+        )
+        return THROTTLED
+
+
+async def queue_quote_refresh(symbol: str, at: datetime | None = None) -> bool:
+    """Queue `refresh_quote` for a Symbol (to run from `at`, if given),
+    unless one is already waiting. Returns whether it was queued."""
+    try:
+        await refresh_quote.configure(queueing_lock=quote_queueing_lock_for(symbol), schedule_at=at).defer_async(
+            symbol=symbol
+        )
+    except AlreadyEnqueued:
+        return False
+    return True
 
 
 # --- identifiers (TradingView Code + ISIN) ----------------------------------

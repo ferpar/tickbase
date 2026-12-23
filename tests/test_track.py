@@ -104,7 +104,7 @@ def test_queued_symbol_is_queued_once(client, yahoo, auth_headers, queue_connect
     track(client, auth_headers, ["AAPL"])
     track(client, auth_headers, ["AAPL"])
     assert queued_symbols(queue_connector) == ["AAPL"]
-    jobs = list(queue_connector.jobs.values())
+    jobs = [j for j in queue_connector.jobs.values() if j["task_name"] == "tickbase.tasks.sync_instrument"]
     assert jobs[0]["queueing_lock"] == tasks.queueing_lock_for("AAPL")
 
 
