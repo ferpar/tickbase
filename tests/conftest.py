@@ -65,13 +65,14 @@ def fake_close(day: date) -> float:
 
 
 class FakeYahoo:
-    """Stands in for the `yfinance` module inside tickbase.quotes and tickbase.yahoo.
+    """Stands in for the `yfinance` module inside tickbase.yahoo.
 
-    Quotes: `prices` maps Symbol → last close (NaN for a Symbol Yahoo lists but
-    can't price). Symbols absent from `prices` are missing from the download
-    frame. Like yfinance 1.6.0 with group_by="ticker", the frame has
-    (symbol, field) MultiIndex columns even for one Symbol; `flat_single`
-    mimics older versions, which returned flat OHLCV columns for one Symbol.
+    Quotes (`history(period="1d")`, counted in `quote_calls`): `prices` maps
+    Symbol → last close (NaN for a Symbol Yahoo lists but can't price); a
+    Symbol absent from `prices` is unknown (YFTzMissingError). `quote_errors`
+    fails one Symbol's fetch; `quote_rate_limited` throttles one Symbol's
+    fetch (as Yahoo does partway through a burst). Currency comes from
+    `fast_info` (`currencies`, counted in `currency_calls`).
 
     History: every weekday from the Symbol's `listed` date has a bar, up to
     and including `today` (whose bar is unfinished, as Yahoo's live bar is),
@@ -96,10 +97,10 @@ class FakeYahoo:
     def __init__(self, prices: dict[str, float], currencies: dict[str, str]):
         self.prices = prices
         self.currencies = currencies
-        self.download_calls: list[list[str]] = []
+        self.quote_calls: list[str] = []
         self.currency_calls: list[str] = []
-        self.download_error: Exception | None = None
-        self.flat_single = False
+        self.quote_errors: dict[str, Exception] = {}
+        self.quote_rate_limited: set[str] = set()
 
         self.today = TODAY
         self.listed: dict[str, date] = {
@@ -156,24 +157,19 @@ class FakeYahoo:
     @property
     def provider_calls(self) -> int:
         return (len(self.history_calls) + len(self.info_calls) + len(self.search_calls)
-                + len(self.download_calls) + len(self.currency_calls))
+                + len(self.quote_calls) + len(self.currency_calls))
 
-    def download(self, tickers, **kwargs):
-        symbols = list(tickers)
-        self.download_calls.append(symbols)
-        if self.download_error is not None:
-            raise self.download_error
-        index = pd.DatetimeIndex(["2026-12-14"])
-        known = [s for s in symbols if s in self.prices]
-        if not known:
-            return pd.DataFrame()
-        if len(symbols) == 1 and self.flat_single:
-            return pd.DataFrame({"Open": [1.0], "Close": [self.prices[symbols[0]]]}, index=index)
-        columns = pd.MultiIndex.from_tuples(
-            [(s, field) for s in known for field in ("Open", "Close")]
-        )
-        row = [v for s in known for v in (1.0, self.prices[s])]
-        return pd.DataFrame([row], index=index, columns=columns)
+    def _quote_history(self, symbol: str, **kwargs):
+        with self._lock:
+            self.quote_calls.append(symbol)
+        if self.rate_limited or symbol in self.quote_rate_limited:
+            raise YFRateLimitError()
+        if symbol in self.quote_errors:
+            raise self.quote_errors[symbol]
+        if symbol not in self.prices:
+            raise YFTzMissingError(symbol)
+        index = pd.DatetimeIndex([pd.Timestamp(self.today)]).tz_localize("Europe/Madrid")
+        return pd.DataFrame({"Open": [1.0], "Close": [self.prices[symbol]]}, index=index)
 
     def history_frame(self, symbol: str, start: date, end_exclusive: date) -> pd.DataFrame:
         first = max(start, self.listed[symbol])
@@ -239,7 +235,8 @@ class FakeYahoo:
         class _Ticker:
             @property
             def fast_info(self):
-                fake.currency_calls.append(symbol)
+                with fake._lock:
+                    fake.currency_calls.append(symbol)
                 return {"currency": fake.currencies.get(symbol)}
 
             @property
@@ -250,6 +247,8 @@ class FakeYahoo:
                 return dict(fake.infos.get(symbol, {"trailingPegRatio": None}))
 
             def history(self, **kwargs):
+                if "period" in kwargs:
+                    return fake._quote_history(symbol, **kwargs)
                 return fake._history(symbol, **kwargs)
 
         return _Ticker()
@@ -313,16 +312,35 @@ def throttle_clock(monkeypatch):
 
 
 @pytest.fixture
+def quote_clock(monkeypatch):
+    """Pin the Quotes' clock (`quotes.now`, the time a Quote is taken and
+    checked) to the real time, to the second, when the test starts;
+    `advance` moves it forward."""
+    clock = ThrottleClock()
+    clock.now = clock.now.replace(microsecond=0)
+    monkeypatch.setattr(quotes, "now", lambda: clock.now)
+    return clock
+
+
+@pytest.fixture
+def yahoo_unreachable(monkeypatch):
+    """Yahoo can't be reached: any use of yfinance fails the test."""
+
+    class Unreachable:
+        def __getattr__(self, name):
+            raise AssertionError(f"yfinance.{name} used: Yahoo is unreachable")
+
+    monkeypatch.setattr(yahoo_module, "yf", Unreachable())
+
+
+@pytest.fixture
 def yahoo(monkeypatch):
     fake = FakeYahoo(
         prices={"SAN.MC": 4.512, "^GSPC": 6050.25, "AAPL": 231.5, "HALTED": math.nan},
         currencies={"SAN.MC": "EUR", "^GSPC": "USD", "AAPL": "USD"},
     )
-    monkeypatch.setattr(quotes, "yf", fake)
     monkeypatch.setattr(yahoo_module, "yf", fake)
-    quotes.clear_caches()
-    yield fake
-    quotes.clear_caches()
+    return fake
 
 
 @pytest.fixture
@@ -374,7 +392,7 @@ def auth_headers():
 
 TABLES = (
     "daily_bars", "splits", "instruments", "tracked_instruments", "tracked_currencies",
-    "fx_rates", "nightly_runs", "nightly_run_symbols", "provider_throttle",
+    "fx_rates", "nightly_runs", "nightly_run_symbols", "provider_throttle", "quotes",
 )
 
 

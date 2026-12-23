@@ -13,7 +13,15 @@ def test_worker_knows_the_periodic_tasks():
         "tickbase.tasks.nightly_sync": "0 5 * * 2-6",
         # 05:30 UTC, Tuesday to Saturday: a half-hour after the bar/FX run.
         "tickbase.tasks.nightly_identifiers": "30 5 * * 2-6",
+        # Minute 50 of every hour, Monday to Friday, all day.
+        "tickbase.tasks.refresh_quotes": "50 * * * 1-5",
     }
+    refresh_quotes = queue_app.tasks["tickbase.tasks.refresh_quotes"]
+    assert (refresh_quotes.queueing_lock, refresh_quotes.lock) == ("refresh_quotes", "refresh_quotes")
+    # Ahead of waiting sync jobs (priority 0), e.g. the Nightly Run's.
+    assert refresh_quotes.priority > 0
+    assert queue_app.tasks["tickbase.tasks.refresh_quote"].priority == refresh_quotes.priority
+    assert queue_app.tasks["tickbase.tasks.refresh_quote"].retry_strategy is DEFAULT_RETRY
     assert queue_app.tasks["tickbase.tasks.nightly_sync"].queueing_lock == "nightly_sync"
     assert queue_app.tasks["tickbase.tasks.nightly_identifiers"].queueing_lock == "nightly_identifiers"
     assert queue_app.tasks["tickbase.tasks.sync_identifiers"].retry_strategy is DEFAULT_RETRY

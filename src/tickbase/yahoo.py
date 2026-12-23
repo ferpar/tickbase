@@ -1,6 +1,6 @@
-"""The provider: Instrument facts, Daily Bar history and search from Yahoo,
-via yfinance. Everything else in Tickbase reaches Yahoo through here (Quotes
-excepted, see `quotes.py`); tests stub `yf` with the `yahoo` fixture.
+"""The provider: Instrument facts, Daily Bar history, Quote prices and search
+from Yahoo, via yfinance. Everything in Tickbase reaches Yahoo through here;
+tests stub `yf` with the `yahoo` fixture.
 
 Ported from AsisTrader (`ticker_service.validate_ticker_with_yfinance` and
 `instrument_metadata`, `market_data_service.fetch_from_yfinance`,
@@ -21,13 +21,14 @@ from datetime import date, timedelta
 
 import pandas as pd
 import yfinance as yf
-from yfinance.exceptions import YFPricesMissingError, YFRateLimitError
+from yfinance.exceptions import YFPricesMissingError, YFRateLimitError, YFTzMissingError
 
 from tickbase import finished_bars
 
 logger = logging.getLogger(__name__)
 
 HISTORY_TIMEOUT_SECONDS = 30
+QUOTE_TIMEOUT_SECONDS = 20
 # Yahoo filters nothing by type, so ask for more than we return and filter.
 SEARCH_FETCH_COUNT = 25
 
@@ -279,6 +280,52 @@ def fetch_history(symbol: str, start: date, end: date) -> History:
     except Exception as exc:
         raise _failure(f"history fetch failed for {symbol}", exc) from exc
     return history_from_frame(df, end)
+
+
+def fetch_last_price(symbol: str) -> float | None:
+    """A Symbol's latest price: the close of its latest session, which is the
+    latest trade while the session is open (`history(period="1d")`, raw like
+    Daily Bars' close). None when Yahoo answered without a price (unknown,
+    delisted or not traded yet). A failed call raises ProviderError
+    (`RateLimited` when Yahoo is throttling).
+
+    One call per Symbol, as `yf.download` makes, but with `raise_errors` so a
+    throttle is told apart from "no price" (`yf.download` logs both alike).
+    """
+    try:
+        df = yf.Ticker(symbol).history(
+            period="1d",
+            interval="1d",
+            auto_adjust=False,
+            timeout=QUOTE_TIMEOUT_SECONDS,
+            raise_errors=True,
+        )
+    except YFPricesMissingError as exc:
+        if "status_code" in (exc.debug_info or ""):
+            raise _failure(f"quote fetch failed for {symbol}", exc) from exc
+        return None
+    except YFTzMissingError:
+        # Yahoo doesn't know the Symbol.
+        return None
+    except Exception as exc:
+        raise _failure(f"quote fetch failed for {symbol}", exc) from exc
+    if df is None or "Close" not in df.columns:
+        return None
+    closes = df["Close"].dropna()
+    if closes.empty:
+        return None
+    return float(closes.iloc[-1])
+
+
+def fetch_currency(symbol: str) -> str | None:
+    """The currency Yahoo prices a Symbol in (`fast_info`), or None if the
+    lookup fails. For Quotes of Symbols with no stored facts."""
+    try:
+        currency = yf.Ticker(symbol).fast_info.get("currency")
+    except Exception:
+        logger.warning("Currency lookup failed for %s", symbol, exc_info=True)
+        return None
+    return currency or None
 
 
 def search(query: str, types: set[str] | None = None, limit: int = 10) -> list[SearchResult]:
