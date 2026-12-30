@@ -253,25 +253,33 @@ QUOTES_CRON = "50 * * * 1-5"
 # Symbol's first Quote. The worker runs one job at a time, so they never run
 # alongside a sync.
 QUOTES_PRIORITY = 10
+# Except the rest of a full refresh a throttle stopped: it waits behind the
+# sync jobs. They all wait for the same pause to end, so going first again it
+# could use up what Yahoo allows and leave them paused, every time.
+QUOTES_RESUME_PRIORITY = -10
 
 
 @app.periodic(cron=QUOTES_CRON)
 @app.task(queueing_lock="refresh_quotes", lock="refresh_quotes", priority=QUOTES_PRIORITY)
-async def refresh_quotes(timestamp: int | None = None) -> str:
+async def refresh_quotes(timestamp: int | None = None, started_at: str | None = None) -> str:
     """The hourly Quote refresh: every Tracked Instrument's Quote, stored
     with the time it was taken (`quotes.refresh_tracked`). Also deferrable by
     hand (README). The queueing lock keeps one waiting at most and the lock
     keeps two from running at once.
 
     While Yahoo is throttling Tickbase it stops (the Quotes not refreshed
-    keep their stored ones) and re-queues itself for the end of the pause;
+    keep their stored ones) and re-queues itself for the end of the pause,
+    behind the waiting sync jobs (`QUOTES_RESUME_PRIORITY`), to go on with
+    the Quotes not checked since the refresh began (`started_at`, ISO);
     the hourly runs due meanwhile find it waiting and add nothing. No
     retries: a Symbol whose fetch fails keeps its stored Quote and the next
     hourly run tries again."""
+    began = started_at or quotes.now().isoformat()
+    not_since = datetime.fromisoformat(started_at) if started_at is not None else None
     try:
-        report = await asyncio.to_thread(quotes.refresh_tracked)
+        report = await asyncio.to_thread(quotes.refresh_tracked, not_since)
     except throttle.Throttled as exc:
-        requeued = await queue_quotes_refresh(at=exc.until)
+        requeued = await resume_quotes_refresh(began, at=exc.until)
         logger.info(
             "Quote refresh: Yahoo fetches paused until %s; %s", exc.until.isoformat(),
             "re-queued for then" if requeued else "a refresh is already waiting",
@@ -284,11 +292,24 @@ async def refresh_quotes(timestamp: int | None = None) -> str:
     return "refreshed"
 
 
-async def queue_quotes_refresh(at: datetime | None = None) -> bool:
-    """Queue the full Quote refresh (to run from `at`, if given), unless one
-    is already waiting. Returns whether it was queued."""
+async def queue_quotes_refresh() -> bool:
+    """Queue the full Quote refresh, unless one is already waiting. Returns
+    whether it was queued."""
     try:
-        await refresh_quotes.configure(schedule_at=at).defer_async()
+        await refresh_quotes.defer_async()
+    except AlreadyEnqueued:
+        return False
+    return True
+
+
+async def resume_quotes_refresh(started_at: str, at: datetime) -> bool:
+    """Queue the rest of the full refresh that began at `started_at`, to run
+    from `at` once no sync job is waiting to run, unless a refresh is already
+    waiting. Returns whether it was queued."""
+    try:
+        await refresh_quotes.configure(schedule_at=at, priority=QUOTES_RESUME_PRIORITY).defer_async(
+            started_at=started_at
+        )
     except AlreadyEnqueued:
         return False
     return True
