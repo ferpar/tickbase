@@ -4,7 +4,10 @@ Stored, never fetched while a request waits (ADR 0003). The `quotes` table
 keeps each Symbol's latest Quote; `/v1/quotes` answers from it (`lookup`).
 
 - **Hourly refresh** (`refresh_tracked`, the worker's `tasks.refresh_quotes`,
-  every hour on weekdays): every Tracked Instrument's Quote.
+  every hour on weekdays): every Tracked Instrument's Quote, the one checked
+  longest ago first. A refresh a throttle stopped goes on later with the
+  ones it hadn't checked (`not_since`), never from the start: a refresh too
+  big for one burst would otherwise be throttled at the same place for ever.
 - **On demand**: a requested Symbol that `needs_refresh` (no stored row yet,
   or untracked and last checked over `UNTRACKED_MAX_AGE` ago) is answered
   from what is stored (`pending` if nothing) and the route queues a one-off
@@ -26,7 +29,9 @@ keeps each Symbol's latest Quote; `/v1/quotes` answers from it (`lookup`).
   every request). A Symbol's first answer without a price is retried like a
   failure (yfinance reports some failed lookups as an unknown Symbol), so a
   new Symbol reads `no_price` only once its retries agree. Only a price
-  resets the throttle's backoff, for the same reason.
+  resets the throttle's backoff, for the same reason, and only once the whole
+  refresh got through: Yahoo answers the first chunks after any pause, so
+  resetting on those would keep every pause at its shortest.
 - **Currency**: the Instrument's stored facts' currency, else the one stored
   with its Quote, else Yahoo's `fast_info` (`yahoo.fetch_currency`).
 - A Symbol longer than any Yahoo Symbol (`SYMBOL`) is `no_price`, never
@@ -263,21 +268,31 @@ def refresh(symbols: Sequence[str]) -> RefreshReport:
             throttled = next((e for e in errors.values() if isinstance(e, yahoo.RateLimited)), None)
             if throttled is not None:
                 raise throttled
-        if prices:
-            throttle.clear()
+    if report.priced:
+        throttle.clear()
     return report
 
 
-def tracked_symbols() -> list[str]:
+def tracked_symbols(not_since: datetime | None = None) -> list[str]:
+    """The Tracked Instruments, the ones whose Quote was checked longest ago
+    first (never checked before all). With `not_since`, only those not
+    checked since then."""
+    t = tracked_instruments
+    query = (
+        sa.select(t.c.symbol)
+        .select_from(t.outerjoin(quotes, quotes.c.symbol == t.c.symbol))
+        .order_by(quotes.c.checked_at.asc().nulls_first(), t.c.symbol)
+    )
+    if not_since is not None:
+        query = query.where(sa.or_(quotes.c.checked_at.is_(None), quotes.c.checked_at < not_since))
     with db.engine().connect() as conn:
-        return list(
-            conn.execute(sa.select(tracked_instruments.c.symbol).order_by(tracked_instruments.c.symbol)).scalars()
-        )
+        return list(conn.execute(query).scalars())
 
 
-def refresh_tracked() -> RefreshReport:
-    """The hourly refresh: every Tracked Instrument's Quote."""
-    return refresh(tracked_symbols())
+def refresh_tracked(not_since: datetime | None = None) -> RefreshReport:
+    """The hourly refresh: every Tracked Instrument's Quote, or, to go on with
+    a refresh a throttle stopped, those not checked since it started."""
+    return refresh(tracked_symbols(not_since))
 
 
 RefreshOutcome = Literal["priced", "no_price", "not_needed"]

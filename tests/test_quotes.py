@@ -10,7 +10,7 @@ import sqlalchemy as sa
 from tickbase import quotes, tasks, throttle, tracking, yahoo as yahoo_module
 from tickbase.queue import app as queue_app
 from tickbase.quotes import StoredQuote, needs_refresh
-from tickbase.schema import instruments
+from tickbase.schema import daily_bars, instruments
 from tickbase.schema import quotes as quotes_table
 from tickbase.symbols import normalize_symbols
 
@@ -19,6 +19,7 @@ HOUR = timedelta(hours=1)
 SINCE = date(2026, 11, 2)
 REFRESH_TASK = "tickbase.tasks.refresh_quote"
 HOURLY_TASK = "tickbase.tasks.refresh_quotes"
+SYNC_TASK = "tickbase.tasks.sync_instrument"
 
 
 def stored(checked_at=T0, price=1.0):
@@ -238,6 +239,72 @@ async def test_a_throttled_hourly_refresh_requeues_itself_for_the_end_of_the_pau
         # The hourly run due meanwhile finds it waiting and adds nothing.
         assert not await tasks.queue_quotes_refresh()
     assert rows(database) == {}
+
+
+@pytest.mark.usefixtures("database")
+async def test_a_refresh_too_big_for_one_burst_finishes_and_never_starves_the_syncs(
+    database, yahoo, quote_clock, throttle_clock, queue_connector, worker, monkeypatch
+):
+    """Yahoo throttles every burst of Quotes partway. The refresh used to go
+    first after each pause and start over, so it never ended, and the sync
+    jobs found every pause already on again: no Daily Bars for days."""
+    symbols = ["AAPL", "NEWCO", "SAN.MC", "^GSPC"]
+    yahoo.prices["NEWCO"] = 7.0
+    tracking.record(symbols, [], SINCE)
+    monkeypatch.setattr(quotes, "QUOTE_CHUNK_SIZE", 1)
+    fetch, burst = yahoo_module.fetch_last_price, []
+
+    def fetch_in_bursts(symbol):
+        if len(burst) == 2:  # Yahoo allows two Quotes between pauses
+            raise yahoo_module.RateLimited("429")
+        burst.append(symbol)
+        return fetch(symbol)
+
+    monkeypatch.setattr(yahoo_module, "fetch_last_price", fetch_in_bursts)
+    async with queue_app.open_async():
+        await tasks.queue_quotes_refresh()
+        await tasks.queue_sync("AAPL")
+        await worker()
+        assert burst == ["AAPL", "NEWCO"]
+        (waiting,) = jobs(queue_connector, HOURLY_TASK, "todo")
+        assert waiting["priority"] < 0  # behind the sync jobs from here on
+        assert jobs(queue_connector, SYNC_TASK, "todo")
+
+        # The pause ends: the sync runs, then the refresh takes up where it stopped.
+        burst.clear()
+        quote_clock.advance(timedelta(minutes=5))
+        throttle_clock.advance(timedelta(minutes=5))
+        await worker()
+    assert burst == ["SAN.MC", "^GSPC"]
+    assert not jobs(queue_connector, HOURLY_TASK, "todo")
+    assert not jobs(queue_connector, SYNC_TASK, "todo")
+    with database.connect() as conn:
+        assert conn.execute(sa.select(sa.func.count()).select_from(daily_bars)).scalar_one() > 0
+    assert throttle.current().throttles == 0
+
+
+@pytest.mark.usefixtures("database")
+def test_a_refresh_throttled_again_after_some_quotes_doubles_the_pause(
+    database, yahoo, quote_clock, throttle_clock, monkeypatch
+):
+    monkeypatch.setattr(quotes, "QUOTE_CHUNK_SIZE", 1)
+    yahoo.quote_rate_limited = {"SAN.MC"}
+    for throttles, minutes in ((1, 5), (2, 10)):
+        with pytest.raises(throttle.Throttled):
+            quotes.refresh(["AAPL", "SAN.MC"])  # AAPL is priced each time
+        state = throttle.current()
+        assert (state.throttles, state.paused_until) == (throttles, throttle_clock.now + timedelta(minutes=minutes))
+        throttle_clock.advance(timedelta(minutes=minutes))
+
+
+@pytest.mark.usefixtures("database")
+def test_a_refresh_starts_with_the_quotes_checked_longest_ago(database, yahoo, quote_clock):
+    tracking.record(["AAPL", "SAN.MC", "^GSPC"], [], SINCE)
+    quotes.refresh(["AAPL"])
+    quote_clock.advance(HOUR)
+    quotes.refresh(["SAN.MC"])
+    assert quotes.tracked_symbols() == ["^GSPC", "AAPL", "SAN.MC"]
+    assert quotes.tracked_symbols(not_since=quote_clock.now) == ["^GSPC", "AAPL"]
 
 
 @pytest.mark.usefixtures("database")
